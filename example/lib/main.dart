@@ -1,4 +1,5 @@
-/// one_request example: HTTP, optional WebSocket, optional connectivity UI.
+/// one_request example: HTTP, optional WebSocket, optional connectivity UI,
+/// progress, keyed cancel, typed parser, cache strategies, SSE, offline queue.
 library;
 
 import 'dart:async';
@@ -42,6 +43,16 @@ class ExamplePage extends StatefulWidget {
   State<ExamplePage> createState() => _ExamplePageState();
 }
 
+class _CatFact {
+  const _CatFact(this.fact, this.length);
+  factory _CatFact.fromJson(dynamic json) => _CatFact(
+        json['fact'] as String? ?? '',
+        (json['length'] as num?)?.toInt() ?? 0,
+      );
+  final String fact;
+  final int length;
+}
+
 class _ExamplePageState extends State<ExamplePage> {
   final _api = OneRequest(baseUrl: 'https://catfact.ninja');
   String _result = 'Tap a button.';
@@ -53,6 +64,10 @@ class _ExamplePageState extends State<ExamplePage> {
   StreamSubscription<dynamic>? _socketMessages;
   StreamSubscription<ConnectivityStatus>? _connSub;
   ConnectivityStatus _connStatus = ConnectivityStatus.unknown;
+  OneSse? _sse;
+  SseState _sseState = SseState.disconnected;
+  StreamSubscription<SseEvent>? _sseEvents;
+  StreamSubscription<OfflineQueueResult>? _queueResults;
 
   @override
   void initState() {
@@ -66,6 +81,8 @@ class _ExamplePageState extends State<ExamplePage> {
   void dispose() {
     _connSub?.cancel();
     unawaited(_closeSocket());
+    unawaited(_closeSse());
+    _queueResults?.cancel();
     super.dispose();
   }
 
@@ -258,6 +275,180 @@ class _ExamplePageState extends State<ExamplePage> {
     }
   }
 
+  // --- Progress callbacks -------------------------------------------------
+
+  Future<void> _downloadWithProgress() async {
+    final result = await _api.send<Map<String, dynamic>>(
+      url: '/facts',
+      method: RequestType.GET,
+      queryParameters: {'limit': 20},
+      loader: false,
+      onReceiveProgress: (received, total) {
+        if (mounted) {
+          setState(
+              () => _result = 'Download progress: $received / $total bytes');
+        }
+      },
+    );
+    result.fold(
+      ifRight: (data) => setState(
+        () => _result =
+            'Downloaded ${(data['data'] as List?)?.length ?? 0} facts.\n$_result',
+      ),
+      ifLeft: (error) => setState(() => _result = error),
+    );
+  }
+
+  // --- Cancellation by key -----------------------------------------------
+
+  Future<void> _cancelByKey() async {
+    final pending = _api.send<Map<String, dynamic>>(
+      url: '/facts',
+      method: RequestType.GET,
+      queryParameters: {'limit': 50},
+      cancelKey: 'facts',
+      cancelPrevious: true,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final wasActive = OneRequest.hasActiveRequest('facts');
+    OneRequest.cancel('facts', 'Cancelled from example');
+    final result = await pending;
+    setState(() {
+      _result = 'active before cancel: $wasActive\n'
+          'active keys now: ${OneRequest.activeRequestKeys}\n'
+          '${result.isRight ? 'finished before cancel' : 'Left: ${result.leftOrNull()}'}';
+    });
+  }
+
+  // --- Typed parser ------------------------------------------------------
+
+  Future<void> _typedParser() async {
+    try {
+      final fact = await _api.request<_CatFact>(
+        url: '/fact',
+        method: RequestType.GET,
+        parser: _CatFact.fromJson,
+      );
+      setState(() => _result = 'parser: ${fact.fact} (${fact.length} chars)');
+    } on RequestException catch (e) {
+      setState(() => _result = 'RequestException ${e.code}: ${e.message}');
+    }
+  }
+
+  // --- Cache strategies --------------------------------------------------
+
+  Future<void> _cacheStrategy() async {
+    final lines = <String>[];
+    final sw = Stopwatch()..start();
+    final first = await _api.send<Map<String, dynamic>>(
+      url: '/fact',
+      method: RequestType.GET,
+      cacheStrategy: CacheStrategy.staleWhileRevalidate,
+      cacheTtl: const Duration(seconds: 30),
+      loader: false,
+      onCacheRevalidated: (fresh) {
+        if (mounted) {
+          setState(() => _result = '$_result\nrevalidated: ${fresh['fact']}');
+        }
+      },
+    );
+    lines.add(
+        '1st (${sw.elapsedMilliseconds} ms): ${first.getOrNull()?['fact'] ?? first.leftOrNull()}');
+    sw.reset();
+    final second = await _api.send<Map<String, dynamic>>(
+      url: '/fact',
+      method: RequestType.GET,
+      cacheStrategy: CacheStrategy.staleWhileRevalidate,
+      loader: false,
+      onCacheRevalidated: (fresh) {
+        if (mounted) {
+          setState(() => _result = '$_result\nrevalidated: ${fresh['fact']}');
+        }
+      },
+    );
+    lines.add(
+        '2nd (${sw.elapsedMilliseconds} ms, cached + refresh): ${second.getOrNull()?['fact'] ?? second.leftOrNull()}');
+    OneRequest.invalidateCachePrefix('/fact');
+    lines.add('invalidateCachePrefix(/fact) done');
+    setState(() => _result = lines.join('\n'));
+  }
+
+  // --- SSE ---------------------------------------------------------------
+
+  Future<void> _connectSse() async {
+    await _closeSse();
+    try {
+      final sse = OneRequest.sse(
+        url: 'https://stream.wikimedia.org/v2/stream/recentchange',
+        autoReconnect: false,
+      );
+      _sse = sse;
+      _sseEvents = sse.events.listen((event) {
+        if (!mounted) return;
+        final text = event.data.length > 160
+            ? '${event.data.substring(0, 160)}…'
+            : event.data;
+        setState(() => _result = 'SSE ${event.event} id=${event.id}: $text');
+      });
+      sse.states.listen((state) {
+        if (mounted) setState(() => _sseState = state);
+      });
+      await sse.ready;
+      if (mounted) {
+        setState(() {
+          _sseState = sse.state;
+          _result = 'SSE ${sse.state.name} ${sse.uri}';
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => _result = 'SSE error: $e');
+    }
+  }
+
+  Future<void> _closeSse() async {
+    await _sseEvents?.cancel();
+    _sseEvents = null;
+    final sse = _sse;
+    _sse = null;
+    if (sse != null) await sse.close();
+    if (mounted) setState(() => _sseState = SseState.disconnected);
+  }
+
+  // --- Offline queue -----------------------------------------------------
+
+  void _toggleOfflineQueue(bool enabled) {
+    if (enabled && !OneRequest.isConnectivityEnabled()) {
+      OneRequest.setConnectivity(ui: ConnectivityUi.none);
+    }
+    OneRequest.setOfflineQueue(enabled: enabled);
+    _queueResults ??= OneRequest.offlineQueueStream.listen((r) {
+      if (mounted) {
+        setState(() => _result =
+            'Replayed ${r.request.method.value} ${r.request.url}: ${r.succeeded ? 'ok' : r.error}');
+      }
+    });
+    setState(() => _result =
+        'Offline queue ${enabled ? 'enabled' : 'disabled'}. Pending: ${OneRequest.offlineQueueLength}');
+  }
+
+  Future<void> _queuePost() async {
+    final result = await _api.send<dynamic>(
+      url: '/facts',
+      method: RequestType.POST,
+      body: {'note': 'queued at ${DateTime.now().toIso8601String()}'},
+      queueIfOffline: true,
+      loader: false,
+    );
+    setState(() => _result =
+        '${result.isRight ? 'sent' : 'Left: ${result.leftOrNull()}'}\nPending: ${OneRequest.offlineQueueLength}');
+  }
+
+  Future<void> _flushQueue() async {
+    final results = await OneRequest.flushOfflineQueue();
+    setState(() => _result =
+        'Flushed ${results.length} request(s). Pending: ${OneRequest.offlineQueueLength}');
+  }
+
   void _toggleWebSocketKillSwitch(bool enabled) {
     if (!enabled) {
       unawaited(_closeSocket());
@@ -292,6 +483,12 @@ class _ExamplePageState extends State<ExamplePage> {
                 Chip(
                   label: Text(
                     'net ${OneRequest.isConnectivityEnabled() ? (_connStatus.online ? 'online' : 'offline') : 'off'}',
+                  ),
+                ),
+                Chip(label: Text('SSE ${_sseState.name}')),
+                Chip(
+                  label: Text(
+                    'queue ${OneRequest.isOfflineQueueEnabled() ? 'on' : 'off'} · ${OneRequest.offlineQueueLength}',
                   ),
                 ),
               ],
@@ -333,6 +530,76 @@ class _ExamplePageState extends State<ExamplePage> {
                     setState(() => _result = 'Cache cleared.');
                   },
                   child: const Text('Clear cache'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Text('Progress, cancel key, parser, cache strategy'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton(
+                  onPressed: _busy ? null : () => _run(_downloadWithProgress),
+                  child: const Text('Download progress'),
+                ),
+                OutlinedButton(
+                  onPressed: _busy ? null : () => _run(_cancelByKey),
+                  child: const Text('Cancel by key'),
+                ),
+                OutlinedButton(
+                  onPressed: _busy ? null : () => _run(_typedParser),
+                  child: const Text('Typed parser'),
+                ),
+                OutlinedButton(
+                  onPressed: _busy ? null : () => _run(_cacheStrategy),
+                  child: const Text('Cache SWR'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Text('Server-Sent Events (optional)'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton(
+                  onPressed: _busy ? null : () => _run(_connectSse),
+                  child: const Text('Connect SSE'),
+                ),
+                OutlinedButton(
+                  onPressed: () => _run(_closeSse),
+                  child: const Text('Close SSE'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Text('Offline queue (off by default)'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilterChip(
+                  label: const Text('enableOfflineQueue'),
+                  selected: OneRequest.isOfflineQueueEnabled(),
+                  onSelected: _toggleOfflineQueue,
+                ),
+                OutlinedButton(
+                  onPressed: _busy ? null : () => _run(_queuePost),
+                  child: const Text('POST queueIfOffline'),
+                ),
+                OutlinedButton(
+                  onPressed: _busy ? null : () => _run(_flushQueue),
+                  child: const Text('Flush queue'),
+                ),
+                TextButton(
+                  onPressed: () async {
+                    await OneRequest.clearOfflineQueue();
+                    if (mounted) {
+                      setState(() => _result = 'Offline queue cleared.');
+                    }
+                  },
+                  child: const Text('Clear queue'),
                 ),
               ],
             ),

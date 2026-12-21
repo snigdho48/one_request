@@ -1,6 +1,6 @@
 # one_request
 
-HTTP, optional WebSockets, and optional connectivity notices for Flutter. One import. Every feature can be skipped, replaced, or turned off from the consuming app.
+HTTP, optional WebSockets, optional Server-Sent Events, optional connectivity notices, and an optional offline request queue for Flutter. One import. Every feature can be skipped, replaced, or turned off from the consuming app.
 
 Works on **Android, iOS, web, Windows, macOS, and Linux**.
 
@@ -26,6 +26,10 @@ Add only `one_request`. Import `package:one_request/one_request.dart` and use th
 | Default REST error parser | `setErrorHandler` / `clearErrorHandler()` |
 | Logging | Off by default |
 | Cache, retries, batch | Off / zero by default |
+| Progress callbacks, `cancelKey`, `parser` | Per call; unused = no overhead |
+| Cache TTL / `CacheStrategy` | Off unless `useCache` / `cacheStrategy` |
+| SSE `sse()` | Don't call it; or `enableSse: false` |
+| Offline queue `queueIfOffline` | Off until `setOfflineQueue()` / `enableOfflineQueue: true` |
 
 ---
 
@@ -122,6 +126,17 @@ Omit a field to leave the current value unchanged. `resetConfig()` restores pack
 | `offlineMessage` | `No internet connection` | Copy |
 | `onlineMessage` | `Back online` | Copy |
 | `connectivityNoticeDuration` | `4s` | Online snack duration |
+| `defaultCacheTtl` | `null` (no expiry) | Default TTL for cached GET responses |
+| `maxCacheEntries` | `100` | LRU cap on the in-memory GET cache |
+| `defaultCacheStrategy` | `cacheFirst` | Strategy used when `useCache: true` and no `cacheStrategy` is passed |
+| `enableSse` | `true` | Kill switch; nothing connects until `sse()` |
+| `sseAutoReconnect` | `false` | Default for new SSE streams |
+| `sseReconnectDelay` | `2s` | Delay between SSE reconnects |
+| `sseMaxReconnectAttempts` | `5` | `0` = unlimited when reconnect is on |
+| `sseDecodeJson` | `true` | Decode JSON event `data` into `SseEvent.json` |
+| `enableOfflineQueue` | `false` | Opt into the offline request queue |
+| `offlineQueueMaxSize` | `50` | Oldest entries drop when the queue is full |
+| `offlineQueueAutoReplay` | `true` | Replay automatically when connectivity comes back |
 
 Helpers with the same knobs: `setOverlaySettings`, `setLoggerEnabled`, `setErrorLoggerEnabled`, `setResponseLoggerEnabled`, `getOverlaySettings`, `isLoggerEnabled`, `isErrorLoggerEnabled`, `isResponseLoggerEnabled`.
 
@@ -147,6 +162,11 @@ Helpers with the same knobs: `setOverlaySettings`, `setLoggerEnabled`, `setError
 | `cancelToken` | `CancelToken` from the one_request import |
 | `interceptors` | Extra interceptors for this call |
 | `formData` | `FormData.fromMap` |
+| `onSendProgress`, `onReceiveProgress` | Upload / download progress `(count, total)` |
+| `cancelKey`, `cancelPrevious` | Cancel by key; `cancelPrevious` drops the earlier request with the same key |
+| `parser` | `T Function(dynamic data)` after `innerData` / `unwrap` |
+| `cacheStrategy`, `cacheTtl`, `onCacheRevalidated` | GET cache behavior (see Cache) |
+| `queueIfOffline` | Queue when the offline queue is enabled and the device/network is down |
 
 Shared client: `OneRequest.client` (prefer `send` / `request` / `setAuth`). `OneRequest.clearCache()` dumps GET cache.
 
@@ -377,6 +397,188 @@ MaterialApp(
 
 ---
 
+## Progress callbacks
+
+`onSendProgress` and `onReceiveProgress` receive `(count, total)` in bytes (`total` is `-1` when unknown). They work on `send`, `request`, and `batch` (map keys `'onSendProgress'` / `'onReceiveProgress'`).
+
+```dart
+await api.send<Map<String, dynamic>>(
+  url: '/upload',
+  method: RequestType.POST,
+  formData: true,
+  body: {'file': api.fileFromByte(filebyte: bytes)},
+  onSendProgress: (sent, total) => debugPrint('upload $sent / $total'),
+);
+
+await api.request<List<int>>(
+  url: '/report.pdf',
+  method: RequestType.GET,
+  responsetype: ResponseType.bytes,
+  onReceiveProgress: (received, total) => debugPrint('download $received / $total'),
+);
+```
+
+---
+
+## Cancellation by key
+
+Give a request a `cancelKey`, then cancel it from anywhere. Keys are removed automatically when the request finishes or fails. A user `cancelToken` still works alongside a key.
+
+```dart
+// Typeahead: a new search cancels the previous one with the same key.
+await api.send<List<dynamic>>(
+  url: '/search',
+  method: RequestType.GET,
+  queryParameters: {'q': query},
+  cancelKey: 'search',
+  cancelPrevious: true,
+);
+
+OneRequest.cancel('search');            // cancel in-flight "search" requests
+OneRequest.cancel('search', 'left page');
+OneRequest.cancelAll();                 // cancel every keyed request
+OneRequest.hasActiveRequest('search');  // bool
+OneRequest.activeRequestKeys;           // unmodifiable Set<String>
+```
+
+A cancelled request returns `Left('Request was cancelled.')` from `send` or throws `RequestException` from `request`.
+
+---
+
+## Typed response parsing
+
+`parser` turns the response into your model. It runs **after** `innerData` / `unwrap`, so `fromJson` receives the inner payload. If the parser throws, `send` returns `Left` and `request` throws `RequestException` with `code: 'PARSE_ERROR'`.
+
+```dart
+class User {
+  User(this.id, this.name);
+  factory User.fromJson(dynamic json) => User(json['id'] as int, json['name'] as String);
+  final int id;
+  final String name;
+}
+
+final user = await api.request<User>(
+  url: '/users/me',
+  method: RequestType.GET,
+  unwrap: true,
+  parser: User.fromJson,
+);
+
+final users = await api.send<List<User>>(
+  url: '/users',
+  method: RequestType.GET,
+  parser: (data) => (data as List).map(User.fromJson).toList(),
+);
+```
+
+---
+
+## Cache: TTL, size cap, strategies
+
+GET responses are cached in memory. Keys include auth / cookie headers, and cached values are returned as copies. `useCache: true` keeps its old behavior (`cacheFirst`).
+
+| `CacheStrategy` | Behavior |
+|---|---|
+| `networkOnly` | Always network; no cache read/write (default when caching is off) |
+| `cacheFirst` | Fresh cached value if present, otherwise network, then cache |
+| `networkFirst` | Network; on failure fall back to a cached value |
+| `staleWhileRevalidate` | Return cached value right away (even if expired) and refresh in the background; `onCacheRevalidated` gets the fresh result |
+| `cacheOnly` | Cache only; `Left` / `RequestException` with `code: 'CACHE_MISS'` if nothing fresh is cached |
+
+```dart
+OneRequest.configure(
+  defaultCacheTtl: const Duration(minutes: 5),
+  maxCacheEntries: 100, // LRU eviction
+  defaultCacheStrategy: CacheStrategy.cacheFirst,
+);
+
+await api.request<List<User>>(
+  url: '/users',
+  method: RequestType.GET,
+  cacheStrategy: CacheStrategy.staleWhileRevalidate,
+  cacheTtl: const Duration(minutes: 1),
+  parser: (data) => (data as List).map(User.fromJson).toList(),
+  onCacheRevalidated: (fresh) => debugPrint('refreshed ${fresh.length} users'),
+);
+
+OneRequest.invalidateCache('/users');                 // one URL (all auth variants)
+OneRequest.invalidateCache('/users', queryParameters: {'page': 2});
+OneRequest.invalidateCachePrefix('/users');           // every URL starting with it
+OneRequest.clearCache();
+```
+
+---
+
+## Server-Sent Events (optional)
+
+Nothing connects until you call `sse()`. Works on all six platforms. Hard-disable with `configure(enableSse: false)` — then `sse()` throws. Defaults: JSON decoding on, reconnect **off**.
+
+```dart
+final sse = OneRequest.sse(
+  url: '/events',                 // or https://other.host/events
+  method: RequestType.GET,        // POST with body works for AI / LLM streams
+  // body: {'prompt': 'hello'},
+  queryParameters: {'topic': 'orders'},
+  headers: {'Authorization': 'Bearer …'},
+  autoReconnect: true,
+  maxReconnectAttempts: 5,
+  reconnectDelay: const Duration(seconds: 2),
+  decodeJson: true,
+  onEvent: (event) => debugPrint('${event.event}: ${event.data}'),
+  onState: (state) {},
+  onError: (error, stack) {},
+);
+
+await sse.ready;
+sse.events.listen((event) {
+  debugPrint('${event.id} ${event.event} ${event.json ?? event.data}');
+});
+sse.states.listen((state) {});
+await sse.close();
+```
+
+- `SseEvent`: `id`, `event` (default `message`), `data`, `json` (decoded or `null`), `retry`.
+- `SseState`: `disconnected` / `connecting` / `connected` / `reconnecting` / `closing`.
+- On reconnect the last received id is sent as `Last-Event-ID`. A server `retry:` field updates the reconnect delay.
+- Also: `client.openSse(...)` (uses that instance's `baseUrl` / `headers`), `OneSse.connect(...)`, `OneRequest.isSseEnabled()`.
+
+---
+
+## Offline request queue (optional, off by default)
+
+When enabled, a request with `queueIfOffline: true` is stored if the device is offline (needs connectivity watching) or fails with a network error. Queued requests replay in FIFO order when connectivity comes back, or when you call `flushOfflineQueue()`.
+
+```dart
+OneRequest.setConnectivity(ui: ConnectivityUi.none); // lets the queue see online/offline
+OneRequest.setOfflineQueue(
+  enabled: true,
+  maxQueueSize: 50,
+  autoReplay: true,
+  saver: (items) async { /* persist items (JSON maps) */ },
+  loader: () async => [],                              // restore saved items
+  onReplayed: (result) => debugPrint('${result.request.url}: ${result.succeeded}'),
+);
+await OneRequest.loadOfflineQueue(); // optional: restore from loader
+
+final result = await api.send<Map<String, dynamic>>(
+  url: '/orders',
+  method: RequestType.POST,
+  body: {'sku': 'A1'},
+  queueIfOffline: true,
+);
+// While queued: Left('Device is offline. Request queued for replay.')
+
+OneRequest.offlineQueueStream.listen((OfflineQueueResult r) {});
+OneRequest.offlineQueueLength;
+OneRequest.offlineQueueItems;          // List<QueuedRequest>
+await OneRequest.flushOfflineQueue();  // manual replay
+await OneRequest.clearOfflineQueue();
+```
+
+Configure equivalents: `enableOfflineQueue`, `offlineQueueMaxSize`, `offlineQueueAutoReplay`. `QueuedRequest` stores `url`, `method`, `body`, `queryParameters`, `header`, and envelope flags (not progress callbacks, parsers, or cancel tokens). A replay that gets a server error is reported as failed and removed; a replay that hits a network error stays queued.
+
+---
+
 ## Logging
 
 Off by default.
@@ -393,13 +595,13 @@ OneRequest.logger; // logging package Logger
 
 ## Re-exported types
 
-From `package:one_request/one_request.dart` you already have `CancelToken`, `Interceptor`, `FormData`, `MultipartFile`, `DioException`, `Either` / `Left` / `Right`, `EasyLoading` / `EasyLoadingMaskType`, plus this package’s `RequestType`, `ResponseType`, `ContentType`, `RequestException`, `OneSocket`, `ConnectivityUi`, `resolveSocketUri`, `resolveRequestUrl`. Add only `one_request` — do not add extra HTTP, socket, or connectivity packages.
+From `package:one_request/one_request.dart` you already have `CancelToken`, `Interceptor`, `FormData`, `MultipartFile`, `DioException`, `Either` / `Left` / `Right`, `EasyLoading` / `EasyLoadingMaskType`, plus this package’s `RequestType`, `ResponseType`, `ContentType`, `RequestException`, `OneSocket`, `ConnectivityUi`, `resolveSocketUri`, `resolveRequestUrl`, `CacheStrategy`, `OneSse`, `SseEvent`, `SseState`, `OfflineQueue`, `QueuedRequest`, `OfflineQueueResult`. Add only `one_request` — do not add extra HTTP, socket, or connectivity packages.
 
 ---
 
 ## Platforms
 
-Declared in `pubspec.yaml`: Android, iOS, web, Windows, macOS, Linux. HTTP and WebSocket run on all of them. Path uploads (`file` / `fileFromPath`) are native-only. Compatibility gates: `tool/check_compatibility.ps1` (analyze + VM tests + Chrome).
+Declared in `pubspec.yaml`: Android, iOS, web, Windows, macOS, Linux. HTTP, WebSocket, SSE, and the offline queue run on all of them. Path uploads (`file` / `fileFromPath`) are native-only. Compatibility gates: `tool/check_compatibility.ps1` (analyze + VM tests + Chrome).
 
 ---
 
@@ -418,7 +620,7 @@ Or stop folding and use `request<T>()`.
 
 ## Example
 
-See [`example/lib/main.dart`](example/lib/main.dart) — HTTP, WebSocket, and connectivity UI toggles.
+See [`example/lib/main.dart`](example/lib/main.dart) — HTTP, WebSocket, connectivity UI toggles, progress, keyed cancel, typed parser, cache strategies, SSE, and the offline queue.
 
 ## License
 

@@ -69,7 +69,7 @@ enum ResponseType {
 extension ParseResponseType on ResponseType {
   /// Returns the [dio.ResponseType] equivalent of the [ResponseType] enum.
   ///
-  /// [ResponseType.value] is used to specify the type of response expected from the server.
+  /// The [value] getter is used to specify the type of response expected from the server.
   ///
   /// [ResponseType.json] is used to specify the type of response expected from the server.
   ///

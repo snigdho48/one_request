@@ -1,39 +1,49 @@
+import 'dart:async';
 import 'dart:core';
-import 'dart:convert';
 
-import 'package:dio/dio.dart' as dio;
 import 'package:dart_either/dart_either.dart';
+import 'package:dio/dio.dart' as dio;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_easyloading/flutter_easyloading.dart';
 import 'package:logging/logging.dart';
+
 import 'auth/auth_interceptor.dart';
+import 'cache/request_cache.dart';
+import 'cancellation/request_cancellation.dart';
+import 'config/one_request_config.dart';
 import 'connectivity/connectivity_notice_host.dart';
 import 'connectivity/connectivity_watch.dart';
+import 'http/error_formatter.dart';
+import 'logging/request_logger.dart';
 import 'model/error.dart';
 import 'model/request_exception.dart';
+import 'offline/offline_queue.dart';
+import 'offline/offline_queue_types.dart';
 import 'platform/io_types.dart';
 import 'resolve_url.dart';
 import 'resourses/types.dart';
 import 'resourses/utils.dart';
 import 'socket/one_socket.dart';
+import 'sse/one_sse.dart';
+import 'sse/sse_types.dart';
 
-typedef ErrorHandler = String Function(
-    Map<String, dynamic> errorBody, int? statusCode, String? url);
-typedef ErrorLogger = void Function(Object error, StackTrace? stackTrace);
+export 'config/one_request_config.dart' show ErrorHandler, ErrorLogger;
 
 class _HttpOutcome<T> {
   _HttpOutcome.success(this.data)
       : error = null,
         exception = null,
         statusCode = null,
-        url = null;
+        url = null,
+        isNetworkFailure = false;
 
   _HttpOutcome.failure({
     required this.error,
     this.exception,
     this.statusCode,
     this.url,
+    this.isNetworkFailure = false,
   }) : data = null;
 
   final T? data;
@@ -41,6 +51,7 @@ class _HttpOutcome<T> {
   final RequestException? exception;
   final int? statusCode;
   final String? url;
+  final bool isNetworkFailure;
 
   bool get isFailure => error != null;
 
@@ -55,58 +66,66 @@ class OneRequest {
   OneRequest({
     this.baseUrl,
     this.headers,
-  });
+  }) {
+    _ensureOfflineExecutor();
+  }
 
-  /// Per-instance HTTP / relative-socket prefix. `null` → [configure] `baseUrl`.
+  /// Per-instance HTTP / relative-socket prefix. null -> [configure] baseUrl.
   final String? baseUrl;
 
   /// Per-instance headers. Merged after [configure] headers, before per-call.
   final Map<String, String>? headers;
 
-  static String? _baseUrl;
-  static Map<String, String>? _globalHeaders;
+  static final OneRequestConfig _config = OneRequestConfig();
+  static final RequestCache _cache = RequestCache();
+  static final RequestCancellationRegistry _cancellation =
+      RequestCancellationRegistry();
+  static final dio.Dio _dio = dio.Dio();
+  static AuthInterceptor? _authInterceptor;
+  static final List<dio.Interceptor> _attachedGlobalInterceptors =
+      <dio.Interceptor>[];
+  static bool _offlineExecutorAttached = false;
 
-  String? get _effectiveBaseUrl => baseUrl ?? _baseUrl;
+  String? get _effectiveBaseUrl => baseUrl ?? _config.baseUrl;
 
   Map<String, String> get _effectiveHeaders => <String, String>{
-        if (_globalHeaders != null) ..._globalHeaders!,
+        if (_config.globalHeaders != null) ..._config.globalHeaders!,
         if (headers != null) ...headers!,
       };
-
-  // Global overlay settings
-  static bool _globalLoaderEnabled = true;
-  static bool _globalErrorOverlayEnabled = true;
-  static bool _globalSuccessOverlayEnabled = true;
-
-  // Global logger settings
-  static bool _loggerEnabled = false; // Disabled by default for production
-  static bool _errorLoggerEnabled = false; // Error logger (disabled by default)
-  static bool _responseLoggerEnabled =
-      false; // Response logger (disabled by default)
-  static bool _sanitizeErrorMessages = true;
-  static int _maxErrorMessageLength = 220;
-  static bool _showStatusCodeInError = false;
-
-  // Global request defaults
-  static int _defaultTimeoutSeconds = 60;
-  static int _defaultMaxRetries = 0;
-  static Duration _defaultRetryDelay = const Duration(seconds: 1);
-  static int _defaultMaxRedirects = 1;
-  static bool _defaultUseCache = false;
-
-  static final dio.Dio _dio = dio.Dio();
-  static final Logger _logger = Logger('OneRequest');
-  static AuthInterceptor? _authInterceptor;
-  static String _authHeaderName = 'Authorization';
-  static bool _loadingConfigured = false;
-  static final List<dio.Interceptor> _attachedGlobalInterceptors = [];
 
   /// Shared Dio client. Prefer [send]/[request]/[setAuth] over using this directly.
   static dio.Dio get client => _dio;
 
+  static void _ensureOfflineExecutor() {
+    if (_offlineExecutorAttached) return;
+    _offlineExecutorAttached = true;
+    OfflineQueue.instance.attachExecutor((QueuedRequest req) async {
+      final outcome = await OneRequest()._httpequest<dynamic>(
+        url: req.url,
+        method: req.method,
+        body: req.body,
+        queryParameters: req.queryParameters,
+        header: req.header,
+        contentType: req.contentType,
+        responsetype: req.responseType,
+        innderData: req.innerData,
+        loader: false,
+        resultOverlay: false,
+        queueIfOffline: false,
+      );
+      return (
+        succeeded: !outcome.isFailure,
+        data: outcome.data,
+        error: outcome.error,
+        isNetworkFailure: outcome.isNetworkFailure,
+      );
+    });
+  }
+
   /// Configure global options for all requests. Every argument is optional;
   /// omit a field to leave the current value unchanged. Overlays, logging,
-  /// retries, and cache can all be turned off from the consuming app.
+  /// retries, cache, WebSocket, SSE, connectivity, and offline queue can all
+  /// be turned off from the consuming app.
   static void configure({
     String? baseUrl,
     Map<String, String>? headers,
@@ -125,12 +144,20 @@ class OneRequest {
     Duration? defaultRetryDelay,
     int? defaultMaxRedirects,
     bool? defaultUseCache,
+    Duration? defaultCacheTtl,
+    int? maxCacheEntries,
+    CacheStrategy? defaultCacheStrategy,
     bool? enableWebSocket,
     bool? wsAutoReconnect,
     bool? wsEncodeJson,
     bool? wsDecodeJson,
     int? wsMaxReconnectAttempts,
     Duration? wsReconnectDelay,
+    bool? enableSse,
+    bool? sseAutoReconnect,
+    Duration? sseReconnectDelay,
+    int? sseMaxReconnectAttempts,
+    bool? sseDecodeJson,
     bool? enableConnectivity,
     ConnectivityUi? connectivityUi,
     bool? showOfflineNotice,
@@ -138,12 +165,16 @@ class OneRequest {
     String? offlineMessage,
     String? onlineMessage,
     Duration? connectivityNoticeDuration,
+    bool? enableOfflineQueue,
+    int? offlineQueueMaxSize,
+    bool? offlineQueueAutoReplay,
   }) {
+    _ensureOfflineExecutor();
     if (baseUrl != null) {
-      _baseUrl = baseUrl;
+      _config.baseUrl = baseUrl;
     }
     if (headers != null) {
-      _globalHeaders = headers;
+      _config.globalHeaders = headers;
     }
     if (interceptors != null) {
       for (final interceptor in _attachedGlobalInterceptors) {
@@ -158,49 +189,56 @@ class OneRequest {
       }
     }
     if (enableLoader != null) {
-      _globalLoaderEnabled = enableLoader;
+      _config.globalLoaderEnabled = enableLoader;
     }
     if (enableErrorOverlay != null) {
-      _globalErrorOverlayEnabled = enableErrorOverlay;
+      _config.globalErrorOverlayEnabled = enableErrorOverlay;
     }
     if (enableSuccessOverlay != null) {
-      _globalSuccessOverlayEnabled = enableSuccessOverlay;
+      _config.globalSuccessOverlayEnabled = enableSuccessOverlay;
     }
-    // Handle logger configuration
     if (enableLogger != null) {
-      // Legacy support: enableLogger enables both error and response logging
-      _errorLoggerEnabled = enableLogger;
-      _responseLoggerEnabled = enableLogger;
+      _config.errorLoggerEnabled = enableLogger;
+      _config.responseLoggerEnabled = enableLogger;
     }
     if (enableErrorLogger != null) {
-      _errorLoggerEnabled = enableErrorLogger;
+      _config.errorLoggerEnabled = enableErrorLogger;
     }
     if (enableResponseLogger != null) {
-      _responseLoggerEnabled = enableResponseLogger;
+      _config.responseLoggerEnabled = enableResponseLogger;
     }
     if (sanitizeErrorMessages != null) {
-      _sanitizeErrorMessages = sanitizeErrorMessages;
+      _config.sanitizeErrorMessages = sanitizeErrorMessages;
     }
     if (maxErrorMessageLength != null && maxErrorMessageLength > 0) {
-      _maxErrorMessageLength = maxErrorMessageLength;
+      _config.maxErrorMessageLength = maxErrorMessageLength;
     }
     if (showStatusCodeInError != null) {
-      _showStatusCodeInError = showStatusCodeInError;
+      _config.showStatusCodeInError = showStatusCodeInError;
     }
     if (defaultTimeoutSeconds != null && defaultTimeoutSeconds > 0) {
-      _defaultTimeoutSeconds = defaultTimeoutSeconds;
+      _config.defaultTimeoutSeconds = defaultTimeoutSeconds;
     }
     if (defaultMaxRetries != null && defaultMaxRetries >= 0) {
-      _defaultMaxRetries = defaultMaxRetries;
+      _config.defaultMaxRetries = defaultMaxRetries;
     }
     if (defaultRetryDelay != null) {
-      _defaultRetryDelay = defaultRetryDelay;
+      _config.defaultRetryDelay = defaultRetryDelay;
     }
     if (defaultMaxRedirects != null && defaultMaxRedirects > 0) {
-      _defaultMaxRedirects = defaultMaxRedirects;
+      _config.defaultMaxRedirects = defaultMaxRedirects;
     }
     if (defaultUseCache != null) {
-      _defaultUseCache = defaultUseCache;
+      _config.defaultUseCache = defaultUseCache;
+    }
+    if (defaultCacheTtl != null) {
+      _config.defaultCacheTtl = defaultCacheTtl;
+    }
+    if (maxCacheEntries != null && maxCacheEntries > 0) {
+      _cache.maxEntries = maxCacheEntries;
+    }
+    if (defaultCacheStrategy != null) {
+      _config.defaultCacheStrategy = defaultCacheStrategy;
     }
     if (enableWebSocket != null) {
       OneSocket.setEnabled(enableWebSocket);
@@ -211,6 +249,15 @@ class OneRequest {
       decodeJson: wsDecodeJson,
       maxReconnectAttempts: wsMaxReconnectAttempts,
       reconnectDelay: wsReconnectDelay,
+    );
+    if (enableSse != null) {
+      OneSse.setEnabled(enableSse);
+    }
+    OneSse.configureDefaults(
+      autoReconnect: sseAutoReconnect,
+      decodeJson: sseDecodeJson,
+      maxReconnectAttempts: sseMaxReconnectAttempts,
+      reconnectDelay: sseReconnectDelay,
     );
     if (enableConnectivity != null ||
         connectivityUi != null ||
@@ -229,123 +276,124 @@ class OneRequest {
         noticeDuration: connectivityNoticeDuration,
       );
     }
-    _updateLoggerEnabled();
+    if (enableOfflineQueue != null ||
+        offlineQueueMaxSize != null ||
+        offlineQueueAutoReplay != null) {
+      OfflineQueue.instance.configure(
+        enabled: enableOfflineQueue,
+        maxQueueSize: offlineQueueMaxSize,
+        autoReplay: offlineQueueAutoReplay,
+      );
+    }
+    _config.updateLoggerEnabled();
   }
 
-  /// Update _loggerEnabled based on error/response logger states
-  /// Request logging is automatically enabled if any logger is enabled
-  static void _updateLoggerEnabled() {
-    _loggerEnabled = _errorLoggerEnabled || _responseLoggerEnabled;
-    // We use debugPrint to avoid lint issues and preserve console readability.
-  }
-
-  /// Set global overlay settings
+  /// Set global overlay settings.
   static void setOverlaySettings({
     bool? enableLoader,
     bool? enableErrorOverlay,
     bool? enableSuccessOverlay,
   }) {
     if (enableLoader != null) {
-      _globalLoaderEnabled = enableLoader;
+      _config.globalLoaderEnabled = enableLoader;
     }
     if (enableErrorOverlay != null) {
-      _globalErrorOverlayEnabled = enableErrorOverlay;
+      _config.globalErrorOverlayEnabled = enableErrorOverlay;
     }
     if (enableSuccessOverlay != null) {
-      _globalSuccessOverlayEnabled = enableSuccessOverlay;
+      _config.globalSuccessOverlayEnabled = enableSuccessOverlay;
     }
   }
 
-  /// Get current overlay settings
+  /// Get current overlay and feature toggle settings.
   static Map<String, bool> getOverlaySettings() {
     return {
-      'loader': _globalLoaderEnabled,
-      'errorOverlay': _globalErrorOverlayEnabled,
-      'successOverlay': _globalSuccessOverlayEnabled,
-      'logger': _loggerEnabled,
-      'errorLogger': _errorLoggerEnabled,
-      'responseLogger': _responseLoggerEnabled,
-      'sanitizeErrorMessages': _sanitizeErrorMessages,
-      'showStatusCodeInError': _showStatusCodeInError,
-      'defaultUseCache': _defaultUseCache,
+      'loader': _config.globalLoaderEnabled,
+      'errorOverlay': _config.globalErrorOverlayEnabled,
+      'successOverlay': _config.globalSuccessOverlayEnabled,
+      'logger': _config.loggerEnabled,
+      'errorLogger': _config.errorLoggerEnabled,
+      'responseLogger': _config.responseLoggerEnabled,
+      'sanitizeErrorMessages': _config.sanitizeErrorMessages,
+      'showStatusCodeInError': _config.showStatusCodeInError,
+      'defaultUseCache': _config.defaultUseCache,
       'webSocket': OneSocket.isEnabled,
+      'sse': OneSse.isEnabled,
       'connectivity': ConnectivityWatch.isEnabled,
+      'offlineQueue': OfflineQueue.instance.isEnabled,
     };
   }
 
-  /// Enable or disable logger globally (legacy method - enables both error and response logging)
-  /// When enabled, all API requests, responses, and errors will be logged with colored output
+  /// Enable or disable logger globally (enables both error and response logging).
   static void setLoggerEnabled(bool enabled) {
-    _errorLoggerEnabled = enabled;
-    _responseLoggerEnabled = enabled;
-    _updateLoggerEnabled();
+    _config.errorLoggerEnabled = enabled;
+    _config.responseLoggerEnabled = enabled;
+    _config.updateLoggerEnabled();
   }
 
-  /// Enable or disable error logger
-  /// When enabled, errors will be logged with colored output
+  /// Enable or disable error logger.
   static void setErrorLoggerEnabled(bool enabled) {
-    _errorLoggerEnabled = enabled;
-    _updateLoggerEnabled();
+    _config.errorLoggerEnabled = enabled;
+    _config.updateLoggerEnabled();
   }
 
-  /// Enable or disable response logger
-  /// When enabled, all API responses (successful and errors) will be logged with colored output
+  /// Enable or disable response logger.
   static void setResponseLoggerEnabled(bool enabled) {
-    _responseLoggerEnabled = enabled;
-    _updateLoggerEnabled();
+    _config.responseLoggerEnabled = enabled;
+    _config.updateLoggerEnabled();
   }
 
-  /// Check if logger is enabled (any type)
-  static bool isLoggerEnabled() {
-    return _loggerEnabled;
-  }
+  /// Check if logger is enabled (any type).
+  static bool isLoggerEnabled() => _config.loggerEnabled;
 
-  /// Check if error logger is enabled
-  static bool isErrorLoggerEnabled() {
-    return _errorLoggerEnabled;
-  }
+  /// Check if error logger is enabled.
+  static bool isErrorLoggerEnabled() => _config.errorLoggerEnabled;
 
-  /// Check if response logger is enabled
-  static bool isResponseLoggerEnabled() {
-    return _responseLoggerEnabled;
-  }
+  /// Check if response logger is enabled.
+  static bool isResponseLoggerEnabled() => _config.responseLoggerEnabled;
 
-  /// Get the logger instance for custom logging
-  static Logger get logger => _logger;
+  /// Get the logger instance for custom logging.
+  static Logger get logger => RequestLogger.logger;
 
   /// Reset global configuration.
   static void resetConfig() {
-    _baseUrl = null;
-    _globalHeaders = null;
     for (final interceptor in _attachedGlobalInterceptors) {
       _dio.interceptors.remove(interceptor);
     }
     _attachedGlobalInterceptors.clear();
-    _loadingConfigured = false;
-    _globalLoaderEnabled = true;
-    _globalErrorOverlayEnabled = true;
-    _globalSuccessOverlayEnabled = true;
-    _loggerEnabled = false;
-    _errorLoggerEnabled = false;
-    _responseLoggerEnabled = false;
-    _sanitizeErrorMessages = true;
-    _maxErrorMessageLength = 220;
-    _showStatusCodeInError = false;
-    _defaultTimeoutSeconds = 60;
-    _defaultMaxRetries = 0;
-    _defaultRetryDelay = const Duration(seconds: 1);
-    _defaultMaxRedirects = 1;
-    _defaultUseCache = false;
-    _cache.clear();
+    _config.reset();
+    _cache.reset();
+    _cancellation.clear();
     OneSocket.resetConfig();
+    OneSse.resetConfig();
     ConnectivityWatch.resetConfig();
+    OfflineQueue.instance.resetConfig();
     clearAuth();
   }
 
+  // ---------------------------------------------------------------------------
+  // Request cancellation helpers
+  // ---------------------------------------------------------------------------
+
+  /// Cancel all active requests registered under [key].
+  static void cancel(String key, [Object? reason]) =>
+      _cancellation.cancel(key, reason);
+
+  /// Cancel every active keyed request.
+  static void cancelAll([Object? reason]) => _cancellation.cancelAll(reason);
+
+  /// Whether at least one request is currently in flight for [key].
+  static bool hasActiveRequest(String key) => _cancellation.hasActive(key);
+
+  /// Unmodifiable set of all currently active request keys.
+  static Set<String> get activeRequestKeys => _cancellation.activeKeys;
+
+  // ---------------------------------------------------------------------------
+  // WebSocket helpers
+  // ---------------------------------------------------------------------------
+
   /// Optional WebSocket. Each call returns a new [OneSocket] — hold as many
-  /// as you need, on any host. [url] may be `ws://` / `wss://` / `http(s)://`
-  /// or a path resolved against [baseUrl] (this call) → instance [OneRequest.baseUrl]
-  /// → [configure] `baseUrl`. Disable with [configure] `enableWebSocket: false`.
+  /// as you need, on any host. Disable with [configure] enableWebSocket: false.
   static OneSocket socket({
     required String url,
     String? baseUrl,
@@ -418,9 +466,95 @@ class OneRequest {
 
   static bool isWebSocketEnabled() => OneSocket.isEnabled;
 
+  // ---------------------------------------------------------------------------
+  // Server-Sent Events (SSE) helpers
+  // ---------------------------------------------------------------------------
+
+  /// Optional Server-Sent Events stream. Supports GET and POST (with [body],
+  /// e.g. for AI/LLM streaming). Disable with [configure] enableSse: false.
+  static OneSse sse({
+    required String url,
+    String? baseUrl,
+    RequestType method = RequestType.GET,
+    Map<String, dynamic>? body,
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    Duration? connectTimeout,
+    bool? autoReconnect,
+    int? maxReconnectAttempts,
+    Duration? reconnectDelay,
+    bool? decodeJson,
+    String? lastEventId,
+    void Function(SseEvent event)? onEvent,
+    void Function(SseState state)? onState,
+    void Function(Object error, StackTrace stackTrace)? onError,
+  }) {
+    return OneRequest(baseUrl: baseUrl).openSse(
+      url: url,
+      baseUrl: baseUrl,
+      method: method,
+      body: body,
+      queryParameters: queryParameters,
+      headers: headers,
+      connectTimeout: connectTimeout,
+      autoReconnect: autoReconnect,
+      maxReconnectAttempts: maxReconnectAttempts,
+      reconnectDelay: reconnectDelay,
+      decodeJson: decodeJson,
+      lastEventId: lastEventId,
+      onEvent: onEvent,
+      onState: onState,
+      onError: onError,
+    );
+  }
+
+  /// Same as [sse], using this instance's [baseUrl] / [headers].
+  OneSse openSse({
+    required String url,
+    String? baseUrl,
+    RequestType method = RequestType.GET,
+    Map<String, dynamic>? body,
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    Duration? connectTimeout,
+    bool? autoReconnect,
+    int? maxReconnectAttempts,
+    Duration? reconnectDelay,
+    bool? decodeJson,
+    String? lastEventId,
+    void Function(SseEvent event)? onEvent,
+    void Function(SseState state)? onState,
+    void Function(Object error, StackTrace stackTrace)? onError,
+  }) {
+    return OneSse.connect(
+      url: url,
+      baseUrl: baseUrl ?? _effectiveBaseUrl,
+      method: method,
+      body: body,
+      queryParameters: queryParameters,
+      headers: headers,
+      globalHeaders: _effectiveHeaders.isEmpty ? null : _effectiveHeaders,
+      connectTimeout: connectTimeout,
+      autoReconnect: autoReconnect,
+      maxReconnectAttempts: maxReconnectAttempts,
+      reconnectDelay: reconnectDelay,
+      decodeJson: decodeJson,
+      lastEventId: lastEventId,
+      client: _dio,
+      onEvent: onEvent,
+      onState: onState,
+      onError: onError,
+    );
+  }
+
+  static bool isSseEnabled() => OneSse.isEnabled;
+
+  // ---------------------------------------------------------------------------
+  // Connectivity helpers
+  // ---------------------------------------------------------------------------
+
   /// Opt into connectivity notices. Off until you call this or
-  /// [configure] with `enableConnectivity: true`. Pass [ui] / a [builder] /
-  /// `ui: ConnectivityUi.none` to choose (or skip) the default snackbar.
+  /// [configure] with enableConnectivity: true.
   static void setConnectivity({
     bool enabled = true,
     ConnectivityUi? ui,
@@ -469,21 +603,73 @@ class OneRequest {
   static Widget connectivityOverlay({required Widget child}) =>
       ConnectivityNoticeHost(child: child);
 
-  // ignore: non_constant_identifier_names
-  // initializer
+  // ---------------------------------------------------------------------------
+  // Offline request queue helpers
+  // ---------------------------------------------------------------------------
+
+  /// Configure and opt into the offline request queue. Off by default.
+  static void setOfflineQueue({
+    bool enabled = true,
+    int? maxQueueSize,
+    bool? autoReplay,
+    OfflineQueueSaver? saver,
+    OfflineQueueLoader? loader,
+    OfflineQueueReplayCallback? onReplayed,
+    bool clearSaver = false,
+    bool clearLoader = false,
+    bool clearOnReplayed = false,
+  }) {
+    _ensureOfflineExecutor();
+    OfflineQueue.instance.configure(
+      enabled: enabled,
+      maxQueueSize: maxQueueSize,
+      autoReplay: autoReplay,
+      saver: saver,
+      loader: loader,
+      onReplayed: onReplayed,
+      clearSaver: clearSaver,
+      clearLoader: clearLoader,
+      clearOnReplayed: clearOnReplayed,
+    );
+  }
+
+  /// Load persisted requests via the configured [OfflineQueueLoader].
+  static Future<void> loadOfflineQueue() {
+    _ensureOfflineExecutor();
+    return OfflineQueue.instance.loadFromStorage();
+  }
+
+  /// Clear all pending requests from the offline queue.
+  static Future<void> clearOfflineQueue() => OfflineQueue.instance.clear();
+
+  /// Manually replay all pending requests in FIFO order.
+  static Future<List<OfflineQueueResult>> flushOfflineQueue() {
+    _ensureOfflineExecutor();
+    return OfflineQueue.instance.flush();
+  }
+
+  /// Number of pending requests currently in the offline queue.
+  static int get offlineQueueLength => OfflineQueue.instance.length;
+
+  /// Unmodifiable snapshot of pending requests in the offline queue.
+  static List<QueuedRequest> get offlineQueueItems =>
+      OfflineQueue.instance.pending;
+
+  /// Stream of results emitted as queued requests are replayed.
+  static Stream<OfflineQueueResult> get offlineQueueStream =>
+      OfflineQueue.instance.results;
+
+  static bool isOfflineQueueEnabled() => OfflineQueue.instance.isEnabled;
+
+  // ---------------------------------------------------------------------------
+  // Loading / overlay helpers
+  // ---------------------------------------------------------------------------
+
   static Future<void>? get dismissLoading => LoadingStuff.loadingDismiss();
   static TransitionBuilder get initLoading => wrap();
 
   /// Composes EasyLoading with an extra overlay (GetMaterialApp, banners, etc).
-  /// Optional — skip this and use your own `builder` if you do not want EasyLoading.
-  ///
-  /// ```dart
-  /// GetMaterialApp(
-  ///   builder: OneRequest.wrap((context, child) => Stack(
-  ///     children: [child!, const OfflineBanner()],
-  ///   )),
-  /// )
-  /// ```
+  /// Optional — skip this and use your own builder if you do not want EasyLoading.
   static TransitionBuilder wrap([TransitionBuilder? overlay]) {
     _ensureLoadingConfig();
     final loading = LoadingStuff.initLoading;
@@ -498,23 +684,19 @@ class OneRequest {
   }
 
   static void _ensureLoadingConfig() {
-    if (_loadingConfigured) return;
+    if (_config.loadingConfigured) return;
     loadingconfig();
   }
 
-  /// Returns the loading function
+  /// Returns the loading function.
   static Future<void>? Function({
     String? status,
     Color? color,
     Widget? indicator,
     BuildContext? context,
   }) get loading => LoadingStuff.loading;
-  // loading widget
-  /// Displays a loading widget with an optional status message, color, and indicator widget.
-  ///
-  /// The [status] parameter is an optional message to display below the loading indicator.
-  /// The [color] parameter is an optional color to use for the loading indicator.
-  /// The [indicator] parameter is an optional widget to use as the loading indicator.
+
+  /// Displays a loading widget with an optional status message, color, and indicator.
   static void loadingWidget({
     String? status,
     Color? color,
@@ -525,28 +707,8 @@ class OneRequest {
         color: color,
         indicator: indicator,
       );
-  // loading config
-  /// Configures the loading widget for the DioRequest class.
-  ///
-  /// This method takes in several optional parameters that allow you to customize
-  /// the appearance of the loading widget. You can specify the indicator widget,
-  /// progress color, background color, indicator color, text color, success widget,
-  /// error widget, and info widget.
-  ///
-  /// Example usage:
-  ///
-  /// ```dart
-  /// DioRequest.loadingconfig(
-  ///   indicator: CircularProgressIndicator(),
-  ///   progressColor: Colors.blue,
-  ///   backgroundColor: Colors.white,
-  ///   indicatorColor: Colors.red,
-  ///   textColor: Colors.black,
-  ///   success: Icon(Icons.check),
-  ///   error: Icon(Icons.error),
-  ///   info: Icon(Icons.info),
-  /// );
-  /// ```
+
+  /// Configures the loading widget appearance.
   static void loadingconfig({
     Widget? indicator,
     Color? progressColor,
@@ -564,7 +726,7 @@ class OneRequest {
     EasyLoadingMaskType? maskType,
     Color? maskColor,
   }) {
-    _loadingConfigured = true;
+    _config.loadingConfigured = true;
     LoadingStuff.configLoad(
       indicator: indicator,
       progressColor: progressColor,
@@ -584,51 +746,34 @@ class OneRequest {
     );
   }
 
-  // filefromByte function
-  /// Returns a [dio.MultipartFile] object from a list of bytes.
-  ///
-  /// The [filebyte] parameter is a required list of bytes that represents the file.
-  ///
-  /// Example usage:
-  /// ```dart
-  /// final fileBytes = await File('path/to/file').readAsBytes();
-  /// final multipartFile = dioRequest.fileFromByte(filebyte: fileBytes);
-  /// ```
-  dio.MultipartFile fileFromByte({required List<int> filebyte}) =>
-      dio.MultipartFile.fromBytes(
-        filebyte,
-      );
-  // filefromString function
-  /// Returns a [dio.MultipartFile] object created from a string.
-  ///
-  /// The [filestring] parameter is a required string that represents the file content.
-  ///
-  /// Example usage:
-  /// ```dart
-  /// final file = dioRequest.fileFormString(filestring: 'file content');
-  /// ```
-  dio.MultipartFile fileFormString({required String filestring}) =>
-      dio.MultipartFile.fromString(
-        filestring,
-      );
+  // ---------------------------------------------------------------------------
+  // File upload helpers
+  // ---------------------------------------------------------------------------
 
-  /// Native (`dart:io`) only — Android, iOS, Windows, macOS, Linux.
+  dio.MultipartFile fileFromByte({required List<int> filebyte}) =>
+      dio.MultipartFile.fromBytes(filebyte);
+
+  dio.MultipartFile fileFormString({required String filestring}) =>
+      dio.MultipartFile.fromString(filestring);
+
+  /// Native (dart:io) only — Android, iOS, Windows, macOS, Linux.
   /// On web use [fileFromByte] or [fileFormString].
   dio.MultipartFile file({required File file, String? filename}) =>
       multipartFromFile(file, filename: filename);
 
-  /// Native (`dart:io`) only. On web use [fileFromByte].
+  /// Native (dart:io) only. On web use [fileFromByte].
   Future<dio.MultipartFile> fileFromPath({
     required String path,
     String? filename,
   }) =>
       multipartFromPath(path, filename: filename);
 
+  // ---------------------------------------------------------------------------
+  // Auth & error handler configuration
+  // ---------------------------------------------------------------------------
+
   /// Attach JWT access tokens and optional refresh-on-401.
   /// Optional — skip this and pass headers/interceptors from the app instead.
-  ///
-  /// Skip adding `dio` to pubspec — interceptors, [CancelToken], and
-  /// [MultipartFile] are re-exported from this package.
   static void setAuth({
     required TokenReader getAccessToken,
     TokenReader? getRefreshToken,
@@ -651,7 +796,7 @@ class OneRequest {
       onRefreshFailed: onRefreshFailed,
       client: _dio,
     );
-    _authHeaderName = headerName;
+    _config.authHeaderName = headerName;
     _dio.interceptors.add(_authInterceptor!);
   }
 
@@ -661,27 +806,16 @@ class OneRequest {
       _dio.interceptors.remove(_authInterceptor);
       _authInterceptor = null;
     }
-    _authHeaderName = 'Authorization';
+    _config.authHeaderName = 'Authorization';
   }
 
-  /// Optional error handler and logger. Defaults to [RestErrorParser.handler].
-  /// The app can replace, wrap, or clear these at any time.
-  static ErrorHandler? _customErrorHandler = RestErrorParser.handler;
-  static ErrorLogger? _customLogger;
+  /// Current error handler, or null if the app cleared it.
+  static ErrorHandler? get errorHandler => _config.customErrorHandler;
 
-  /// Current error handler, or `null` if the app cleared it.
-  static ErrorHandler? get errorHandler => _customErrorHandler;
-
-  /// Current error logger, or `null` if none is set.
-  static ErrorLogger? get errorLogger => _customLogger;
+  /// Current error logger, or null if none is set.
+  static ErrorLogger? get errorLogger => _config.customLogger;
 
   /// Replace only the pieces you pass. Omitted arguments stay as they are.
-  ///
-  /// ```dart
-  /// OneRequest.setErrorHandler(handler: myParser); // keep logger
-  /// OneRequest.setErrorHandler(logger: myLog);     // keep parser
-  /// OneRequest.setErrorHandler(clearHandler: true); // built-in extraction only
-  /// ```
   static void setErrorHandler({
     ErrorHandler? handler,
     ErrorLogger? logger,
@@ -689,53 +823,65 @@ class OneRequest {
     bool clearLogger = false,
   }) {
     if (clearHandler) {
-      _customErrorHandler = null;
+      _config.customErrorHandler = null;
     } else if (handler != null) {
-      _customErrorHandler = handler;
+      _config.customErrorHandler = handler;
     }
     if (clearLogger) {
-      _customLogger = null;
+      _config.customLogger = null;
     } else if (logger != null) {
-      _customLogger = logger;
+      _config.customLogger = logger;
     }
   }
 
   /// Restore the built-in REST parser and clear the logger.
   static void resetErrorHandler() {
-    _customErrorHandler = RestErrorParser.handler;
-    _customLogger = null;
+    _config.customErrorHandler = RestErrorParser.handler;
+    _config.customLogger = null;
   }
 
   /// Turn off the custom parser and logger. Payload extraction still runs.
   static void clearErrorHandler() {
-    _customErrorHandler = null;
-    _customLogger = null;
+    _config.customErrorHandler = null;
+    _config.customLogger = null;
   }
 
-  // Simple in-memory cache for GET requests. Bounded LRU; keys include auth.
-  static const int _cacheMaxEntries = 128;
-  static final Map<String, dynamic> _cache = <String, dynamic>{};
+  // ---------------------------------------------------------------------------
+  // Cache helpers
+  // ---------------------------------------------------------------------------
 
-  /// Clear the in-memory cache
+  /// Clear the entire in-memory GET cache.
   static void clearCache() => _cache.clear();
 
-  // send request function constructor
-  /// Sends an HTTP request with the given parameters and returns a [Future] that
-  /// completes with an [Either] of error [String] (`Left`) or response data (`Right`).
+  /// Invalidate cached entries for [url] (and optional [queryParameters]).
   ///
-  /// The [body] parameter is an optional map of key-value pairs to include in the
-  /// request body. The [queryParameters] parameter is an optional map of key-value
-  /// pairs to include in the request URL query string. The [formData] parameter
-  /// specifies whether to send the request as form data. The [responsetype]
-  /// parameter specifies the expected response type. The [url] parameter is the
-  /// URL to send the request to. The [method] parameter is the HTTP method to use.
-  /// The [header] parameter is an optional map of key-value pairs to include in
-  /// the request headers. The [maxRedirects] parameter specifies the maximum
-  /// number of redirects to follow. The [contentType] parameter specifies the
-  /// content type of the request body. The [timeout] parameter specifies the
-  /// number of seconds to wait for a response before timing out. The [innderData]
-  /// parameter specifies whether to include the response data in the returned
-  /// [Either] object.
+  /// Pass [headers] to target a specific auth/cookie variant, or omit [headers]
+  /// to invalidate all variants for that URL and query.
+  static void invalidateCache(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+  }) {
+    _cache.invalidate(
+      url,
+      baseUrl: _config.baseUrl,
+      queryParameters: queryParameters,
+      headers: headers,
+      authHeaderName: _config.authHeaderName,
+    );
+  }
+
+  /// Invalidate all cached entries whose URL starts with [prefix].
+  static void invalidateCachePrefix(String prefix) {
+    _cache.invalidatePrefix(prefix, baseUrl: _config.baseUrl);
+  }
+
+  // ---------------------------------------------------------------------------
+  // HTTP request methods: send(), request(), batch()
+  // ---------------------------------------------------------------------------
+
+  /// Sends an HTTP request and returns an [Either] of error [String] (Left)
+  /// or response data [T] (Right).
   Future<Either<String, T>> send<T extends Object?>({
     Map<String, dynamic>? body,
     Map<String, dynamic>? queryParameters,
@@ -752,10 +898,19 @@ class OneRequest {
     bool loader = true,
     bool resultOverlay = true,
     dio.CancelToken? cancelToken,
+    String? cancelKey,
+    bool cancelPrevious = false,
     List<dio.Interceptor>? interceptors,
     int? maxRetries,
     Duration? retryDelay,
     bool? useCache,
+    CacheStrategy? cacheStrategy,
+    Duration? cacheTtl,
+    void Function(T data)? onCacheRevalidated,
+    dio.ProgressCallback? onSendProgress,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+    bool queueIfOffline = false,
   }) =>
       _httpequest<T>(
         body: body,
@@ -769,19 +924,26 @@ class OneRequest {
         responsetype: responsetype,
         contentType: contentType,
         innderData: innderData || innerData,
+        unwrap: false,
         loader: loader,
         resultOverlay: resultOverlay,
         cancelToken: cancelToken,
+        cancelKey: cancelKey,
+        cancelPrevious: cancelPrevious,
         interceptors: interceptors,
         maxRetries: maxRetries,
         retryDelay: retryDelay,
         useCache: useCache,
+        cacheStrategy: cacheStrategy,
+        cacheTtl: cacheTtl,
+        onCacheRevalidated: onCacheRevalidated,
+        onSendProgress: onSendProgress,
+        onReceiveProgress: onReceiveProgress,
+        parser: parser,
+        queueIfOffline: queueIfOffline,
       ).then((outcome) => outcome.toEither());
 
-  /// Same as [send], but unwraps [Either]: returns data or throws [RequestException].
-  ///
-  /// This is the API used in production apps so callers do not fold every call.
-  /// Set [innerData] to pull the nested `data` field from `{data: ...}` envelopes.
+  /// Same as [send], but unwraps [Either]: returns [T] or throws [RequestException].
   Future<T> request<T extends Object?>({
     Map<String, dynamic>? body,
     Map<String, dynamic>? queryParameters,
@@ -799,10 +961,19 @@ class OneRequest {
     bool loader = true,
     bool resultOverlay = true,
     dio.CancelToken? cancelToken,
+    String? cancelKey,
+    bool cancelPrevious = false,
     List<dio.Interceptor>? interceptors,
     int? maxRetries,
     Duration? retryDelay,
     bool? useCache,
+    CacheStrategy? cacheStrategy,
+    Duration? cacheTtl,
+    void Function(T data)? onCacheRevalidated,
+    dio.ProgressCallback? onSendProgress,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+    bool queueIfOffline = false,
   }) async {
     final outcome = await _httpequest<T>(
       body: body,
@@ -816,13 +987,23 @@ class OneRequest {
       contentType: contentType,
       timeout: timeout,
       innderData: innderData || innerData,
+      unwrap: unwrap,
       loader: loader,
       resultOverlay: resultOverlay,
       cancelToken: cancelToken,
+      cancelKey: cancelKey,
+      cancelPrevious: cancelPrevious,
       interceptors: interceptors,
       maxRetries: maxRetries,
       retryDelay: retryDelay,
       useCache: useCache,
+      cacheStrategy: cacheStrategy,
+      cacheTtl: cacheTtl,
+      onCacheRevalidated: onCacheRevalidated,
+      onSendProgress: onSendProgress,
+      onReceiveProgress: onReceiveProgress,
+      parser: parser,
+      queueIfOffline: queueIfOffline,
     );
     if (outcome.isFailure) {
       throw outcome.exception ??
@@ -832,813 +1013,10 @@ class OneRequest {
             url: outcome.url,
           );
     }
-    final data = outcome.data as T;
-    if (unwrap) {
-      return unwrapPayload(data) as T;
-    }
-    return data;
-  }
-
-  // main request function
-  /// Sends an HTTP request using Dio package.
-  ///
-  /// [body] is the request body.
-  ///
-  /// [queryParameters] is the query parameters of the request.
-  ///
-  /// [formData] is a boolean value indicating whether the request is a form data or not.
-  ///
-  /// [responsetype] is the response type of the request.
-  ///
-  /// [url] is the URL of the request.
-  ///
-  /// [method] is the HTTP method of the request.
-  ///
-  /// [header] is the header of the request.
-  ///
-  /// [maxRedirects] is the maximum number of redirects to follow.
-  ///
-  /// [contentType] is the content type of the request.
-  ///
-  /// [timeout] is the timeout duration of the request.
-  ///
-  /// [options] is the options of the request.
-  ///
-  /// [innderData] is a boolean value indicating whether to return the inner data of the response or not.
-  ///
-  /// Returns a [Future] of [Either] of dynamic and [CustomExceptionHandlers].
-  // ANSI color codes for terminal output
-  static const String _reset = '\x1B[0m';
-  static const String _bold = '\x1B[1m';
-  static const String _red = '\x1B[31m';
-  static const String _green = '\x1B[32m';
-  static const String _yellow = '\x1B[33m';
-  static const String _blue = '\x1B[34m';
-  static const String _magenta = '\x1B[35m';
-  static const String _cyan = '\x1B[36m';
-  static const String _gray = '\x1B[90m';
-  static const String _white = '\x1B[37m';
-
-  // Helper to mask sensitive headers for logging
-  static Map<String, String> _maskSensitiveHeaders(
-      Map<String, String> headers) {
-    final Map<String, String> masked = Map<String, String>.from(headers);
-    final sensitive = <String>{
-      'authorization',
-      'cookie',
-      'set-cookie',
-      _authHeaderName.toLowerCase(),
-    };
-    for (final key in masked.keys.toList()) {
-      if (!sensitive.contains(key.toLowerCase())) continue;
-      final value = masked[key]!;
-      masked[key] = value.length > 12 ? '${value.substring(0, 8)}...' : '***';
-    }
-    return masked;
-  }
-
-  // Helper to format request/response for logging with colors
-  static void _logRequest({
-    required String method,
-    required String url,
-    Map<String, String>? headers,
-    Map<String, dynamic>? queryParameters,
-    Map<String, dynamic>? body,
-    bool formData = false,
-  }) {
-    // Auto-enable request logging if any logger is enabled
-    if (!_loggerEnabled) return;
-
-    final StringBuffer buffer = StringBuffer();
-    buffer.writeln(
-        '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-    buffer.writeln(
-        '$_bold$_blue📤 ONE_REQUEST:$_reset $_bold$_white$method$_reset $_cyan$url$_reset');
-    buffer.writeln(
-        '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-
-    if (queryParameters != null && queryParameters.isNotEmpty) {
-      buffer.writeln('$_yellow📋 Query Parameters:$_reset');
-      queryParameters.forEach((key, value) {
-        buffer.writeln('$_gray   $key:$_reset $_white$value$_reset');
-      });
-    }
-
-    if (headers != null && headers.isNotEmpty) {
-      final maskedHeaders = _maskSensitiveHeaders(headers);
-      buffer.writeln('$_yellow📨 Headers:$_reset');
-      maskedHeaders.forEach((key, value) {
-        buffer.writeln('$_gray   $key:$_reset $_white$value$_reset');
-      });
-    }
-
-    if (body != null && body.isNotEmpty) {
-      buffer.writeln('$_yellow📦 Request Body:$_reset');
-      if (formData) {
-        buffer.writeln('$_gray   [FormData] ${body.length} fields$_reset');
-        // Don't print form data fields as they might contain large base64 images
-      } else {
-        final String bodyStr = body.toString();
-        if (bodyStr.length > 500) {
-          buffer.writeln(
-              '$_gray   ${bodyStr.substring(0, 500)}... (truncated)$_reset');
-        } else {
-          buffer.writeln('$_gray   $bodyStr$_reset');
-        }
-      }
-    }
-    buffer.writeln(
-        '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-
-    // Print directly to preserve colors without logging package formatting
-    debugPrint(buffer.toString());
-  }
-
-  static void _logResponse({
-    required int? statusCode,
-    required String? statusMessage,
-    dynamic data,
-    required String url,
-    required Duration duration,
-  }) {
-    // Only log if response logger is enabled AND it's not an error (errors are handled by error logger)
-    // Response logger shows successful responses (2xx, 3xx) only
-    if (!_responseLoggerEnabled) return;
-
-    // Skip error responses (4xx, 5xx) - they are handled by error logger
-    if (statusCode != null && statusCode >= 400) {
-      return; // Don't log errors here, error logger will handle them
-    }
-
-    // Determine color based on status code
-    String statusColor = _green; // Success (2xx)
-    String statusIcon = '✅';
-    if (statusCode != null) {
-      if (statusCode >= 300 && statusCode < 400) {
-        statusColor = _yellow; // Redirect (3xx)
-        statusIcon = '⚠️';
-      }
-    }
-
-    final StringBuffer buffer = StringBuffer();
-    buffer.writeln(
-        '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-    buffer.writeln(
-        '$_bold$_green📥 ONE_REQUEST RESPONSE:$_reset $_cyan$url$_reset');
-    buffer.writeln(
-        '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-    buffer.writeln(
-        '$_magenta⏱️  Duration:$_reset $_white${duration.inMilliseconds}ms$_reset');
-    buffer.writeln(
-        '$_magenta📊 Status:$_reset $statusColor$statusIcon $statusCode${statusMessage != null ? ' $statusMessage' : ''}$_reset');
-
-    if (data != null) {
-      buffer.writeln('$_yellow📦 Response Data:$_reset');
-
-      // Format data nicely based on type
-      String formattedData = '';
-      try {
-        if (data is Map || data is List) {
-          // Use jsonEncode for proper JSON formatting
-          const encoder = JsonEncoder.withIndent('  ');
-          formattedData = encoder.convert(data);
-        } else if (data is String) {
-          // Try to parse as JSON for formatting, fallback to string
-          try {
-            final dynamic decoded = jsonDecode(data);
-            const encoder = JsonEncoder.withIndent('  ');
-            formattedData = encoder.convert(decoded);
-          } catch (_) {
-            formattedData = data;
-          }
-        } else {
-          formattedData = data.toString();
-        }
-      } catch (e) {
-        // Fallback to toString if formatting fails
-        formattedData = data.toString();
-      }
-
-      // Print header first
-      debugPrint(buffer.toString());
-      buffer.clear();
-
-      // Split into lines and print each line separately to avoid buffer issues
-      final List<String> lines = formattedData.split('\n');
-      for (final line in lines) {
-        // Print each line immediately to avoid truncation
-        debugPrint('$_gray   $line$_reset');
-      }
-
-      // Print footer
-      debugPrint(
-          '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-    } else {
-      buffer.writeln('$_gray   (empty response)$_reset');
-      buffer.writeln(
-          '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-      // Print directly to preserve colors without logging package formatting
-      debugPrint(buffer.toString());
-    }
-  }
-
-  static void _logError({
-    required String error,
-    required String url,
-    int? statusCode,
-  }) {
-    // Only log if error logger is enabled
-    if (!_errorLoggerEnabled) return;
-
-    final StringBuffer buffer = StringBuffer();
-    buffer.writeln(
-        '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-    buffer.writeln('$_bold$_red❌ ONE_REQUEST ERROR:$_reset $_cyan$url$_reset');
-    buffer.writeln(
-        '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-    if (statusCode != null) {
-      buffer.writeln('$_yellow📊 Status Code:$_reset $_red$statusCode$_reset');
-    }
-    buffer.writeln('$_red💥 Error:$_reset $_white$error$_reset');
-    buffer.writeln(
-        '$_cyan━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$_reset');
-
-    // Print directly to preserve colors without logging package formatting
-    debugPrint(buffer.toString());
-  }
-
-  static void _logWarning({
-    required String message,
-    required String url,
-  }) {
-    // Warnings are part of error logging
-    if (!_errorLoggerEnabled) return;
-
-    final String formattedMessage =
-        '$_yellow⚠️  WARNING:$_reset $_cyan$url$_reset\n$_yellow   $message$_reset';
-    // Print directly to preserve colors
-    debugPrint(formattedMessage);
-  }
-
-  static void _logInfo({
-    required String message,
-    String? url,
-  }) {
-    // Info messages are part of response logging
-    if (!_responseLoggerEnabled) return;
-
-    final String formattedMessage = url != null
-        ? '$_blueℹ️  INFO:$_reset $_cyan$url$_reset\n$_blue   $message$_reset'
-        : '$_blueℹ️  INFO:$_reset\n$_blue   $message$_reset';
-    // Print directly to preserve colors
-    debugPrint(formattedMessage);
-  }
-
-  String _finalizeErrorMessage(String message, {int? statusCode}) {
-    String sanitized = message.trim();
-    if (sanitized.isEmpty) {
-      sanitized = 'An unexpected error occurred.';
-    }
-
-    if (_sanitizeErrorMessages) {
-      sanitized = sanitized
-          .replaceFirst(RegExp(r'^DioException(?:\s*\[[^\]]+\])?:\s*'), '')
-          .replaceAll(RegExp(r'\s+'), ' ');
-      if (sanitized.contains('\n')) {
-        sanitized = sanitized.split('\n').first.trim();
-      }
-    }
-
-    if (sanitized.length > _maxErrorMessageLength) {
-      sanitized = '${sanitized.substring(0, _maxErrorMessageLength)}...';
-    }
-
-    if (_showStatusCodeInError && statusCode != null) {
-      sanitized = '[$statusCode] $sanitized';
-    }
-    return sanitized;
-  }
-
-  Future<_HttpOutcome<T>> _httpequest<T extends Object?>({
-    Map<String, dynamic>? body,
-    Map<String, dynamic>? queryParameters,
-    bool formData = false,
-    ResponseType responsetype = ResponseType.json,
-    required String url,
-    required RequestType method,
-    Map<String, String>? header,
-    int? maxRedirects,
-    ContentType contentType = ContentType.json,
-    int? timeout,
-    dio.Options? options,
-    bool innderData = false,
-    bool loader = true,
-    bool resultOverlay = true,
-    dio.CancelToken? cancelToken,
-    List<dio.Interceptor>? interceptors,
-    int? maxRetries,
-    Duration? retryDelay,
-    bool? useCache,
-  }) async {
-    final startTime = DateTime.now();
-    final int effectiveTimeout = timeout ?? _defaultTimeoutSeconds;
-    final int effectiveMaxRetries = maxRetries ?? _defaultMaxRetries;
-    final Duration effectiveRetryDelay = retryDelay ?? _defaultRetryDelay;
-    final int effectiveMaxRedirects = maxRedirects ?? _defaultMaxRedirects;
-    final bool effectiveUseCache = useCache ?? _defaultUseCache;
-
-    url = resolveRequestUrl(url, baseUrl: _effectiveBaseUrl);
-
-    // Merge: configure headers → instance headers → per-request (last wins)
-    Map<String, String> finalHeaders = {
-      ..._effectiveHeaders,
-      if (header != null) ...header,
-    };
-
-    // Set default headers if none provided. Form uploads must not force JSON
-    // so Dio can attach the multipart boundary.
-    if (finalHeaders.isEmpty) {
-      finalHeaders = {
-        if (!formData) 'Content-Type': 'application/json',
-        'Accept': 'application/json',
-      };
-    } else {
-      if (!formData) {
-        finalHeaders.putIfAbsent('Content-Type', () => 'application/json');
-      }
-      finalHeaders.putIfAbsent('Accept', () => 'application/json');
-    }
-
-    // Log request
-    _logRequest(
-      method: method.value,
-      url: url,
-      headers: finalHeaders,
-      queryParameters: queryParameters,
-      body: body,
-      formData: formData,
-    );
-
-    final r = _dioForCall(interceptors);
-
-    final bool isGet = method == RequestType.GET;
-    var cacheHeaders = Map<String, String>.from(finalHeaders);
-    if (_authInterceptor != null &&
-        _headerValue(cacheHeaders, _authHeaderName) == null) {
-      final token = await _authInterceptor!.getAccessToken();
-      if (token != null && token.isNotEmpty) {
-        cacheHeaders[_authHeaderName] =
-            '${_authInterceptor!.headerPrefix}$token';
-      }
-    }
-    final String? cacheKey =
-        isGet ? _buildCacheKey(url, queryParameters, cacheHeaders) : null;
-    if (effectiveUseCache &&
-        isGet &&
-        cacheKey != null &&
-        _cache.containsKey(cacheKey)) {
-      final dynamic cached = _readCache(cacheKey);
-      return _HttpOutcome.success(cached as T);
-    }
-
-    // Loader / overlay only if the app left them on (global AND per-request).
-    final shouldShowLoader = loader && _globalLoaderEnabled;
-    final shouldShowOverlay = resultOverlay &&
-        (_globalErrorOverlayEnabled || _globalSuccessOverlayEnabled);
-    if (shouldShowLoader || shouldShowOverlay) {
-      _ensureLoadingConfig();
-    }
-    if (shouldShowLoader) {
-      LoadingStuff.loading();
-    }
-
-    int attempt = 0;
-    int redirectsFollowed = 0;
-    final timeoutDuration = Duration(seconds: effectiveTimeout);
-    try {
-      while (true) {
-        final timeoutToken = dio.CancelToken();
-        if (cancelToken != null) {
-          cancelToken.whenCancel.then((_) {
-            if (!timeoutToken.isCancelled) {
-              timeoutToken.cancel(cancelToken.cancelError?.message);
-            }
-          });
-        }
-        try {
-          final dio.Response response = await r
-              .request(
-            url,
-            data: formData && body != null ? dio.FormData.fromMap(body) : body,
-            queryParameters: queryParameters,
-            options: options ??
-                dio.Options(
-                  contentType: formData ? null : contentType.value,
-                  responseType: responsetype.value,
-                  followRedirects: effectiveMaxRedirects > 0,
-                  method: method.value,
-                  headers: finalHeaders,
-                  maxRedirects:
-                      effectiveMaxRedirects > 0 ? effectiveMaxRedirects : 0,
-                  sendTimeout: timeoutDuration,
-                  receiveTimeout: timeoutDuration,
-                  connectTimeout: kIsWeb ? null : timeoutDuration,
-                  validateStatus: (status) => true,
-                ),
-            cancelToken: timeoutToken,
-          )
-              .timeout(
-            timeoutDuration,
-            onTimeout: () {
-              if (!timeoutToken.isCancelled) {
-                timeoutToken.cancel('Request timeout');
-              }
-              _logError(
-                error: 'Request timeout after ${effectiveTimeout}s',
-                url: url,
-                statusCode: null,
-              );
-              throw ApiNotRespondingException('Request timeout', url);
-            },
-          );
-
-          final duration = DateTime.now().difference(startTime);
-
-          if (shouldShowLoader) {
-            EasyLoading.dismiss();
-          }
-
-          // Success responses
-          if ([200, 201, 202, 203, 204].contains(response.statusCode)) {
-            final dynamic responseJson = response.data;
-
-            // Log successful response - pass all data types
-            _logResponse(
-              statusCode: response.statusCode,
-              statusMessage: response.statusMessage,
-              data:
-                  responseJson, // Pass the actual response data (can be Map, List, String, etc.)
-              url: url,
-              duration: duration,
-            );
-
-            if (innderData) {
-              try {
-                if (responseJson is Map &&
-                    responseJson['data'] != null &&
-                    responseJson['data'] != '') {
-                  if (effectiveUseCache && isGet && cacheKey != null) {
-                    _writeCache(cacheKey, responseJson['data']);
-                  }
-                  return _HttpOutcome.success(responseJson['data'] as T);
-                } else {
-                  if (resultOverlay &&
-                      _globalSuccessOverlayEnabled &&
-                      responseJson is Map &&
-                      responseJson['message'] != null) {
-                    EasyLoading.showSuccess(responseJson['message'].toString());
-                  }
-                  return _failure<T>(
-                    responseJson.toString(),
-                    url: url,
-                    statusCode: response.statusCode,
-                    body: responseJson,
-                  );
-                }
-              } catch (e) {
-                final msg =
-                    CustomExceptionHandlers(error: e).getExceptionString();
-                _logError(
-                  error: msg,
-                  url: url,
-                  statusCode: response.statusCode,
-                );
-                if (resultOverlay && _globalErrorOverlayEnabled) {
-                  LoadingStuff.showError(msg);
-                }
-                return _failure<T>(
-                  msg,
-                  url: url,
-                  statusCode: response.statusCode,
-                );
-              }
-            }
-            if (resultOverlay && _globalSuccessOverlayEnabled) {
-              EasyLoading.showSuccess(
-                  response.statusMessage?.toString() ?? 'Success');
-            }
-            if (effectiveUseCache && isGet && cacheKey != null) {
-              _writeCache(cacheKey, responseJson);
-            }
-            return _HttpOutcome.success(responseJson as T);
-          } else {
-            // Handle non-2xx responses (3xx redirects, 4xx/5xx errors)
-            String errorMsg;
-
-            // Handle redirects (3xx status codes) - these are logged as responses, not errors
-            if (response.statusCode != null &&
-                response.statusCode! >= 300 &&
-                response.statusCode! < 400) {
-              // Log redirect as a response (3xx are part of response logging)
-              _logResponse(
-                statusCode: response.statusCode,
-                statusMessage: response.statusMessage,
-                data: response.data, // Pass the actual response data
-                url: url,
-                duration: duration,
-              );
-
-              final String? location = response.headers.value('location') ??
-                  response.headers.value('Location');
-              if (location != null) {
-                _logInfo(
-                    message: 'Redirect detected: $url → $location', url: url);
-                // Try to follow redirect by making a new request
-                if (effectiveMaxRedirects > 0 &&
-                    redirectsFollowed < effectiveMaxRedirects) {
-                  _logInfo(
-                      message: 'Following redirect to: $location',
-                      url: location);
-                  url = Uri.parse(url).resolve(location).toString();
-                  redirectsFollowed++;
-                  continue;
-                } else {
-                  errorMsg =
-                      'Redirect not followed. Please check URL: $url (Status: ${response.statusCode})';
-                }
-              } else {
-                errorMsg =
-                    'Redirect ${response.statusCode} but no location header found';
-              }
-            } else if (_customErrorHandler != null &&
-                _asStringKeyedMap(response.data) != null) {
-              final customMsg = _customErrorHandler!(
-                  _asStringKeyedMap(response.data)!, response.statusCode, url);
-              // Ensure custom error handler doesn't return empty string
-              errorMsg = (customMsg.trim().isNotEmpty)
-                  ? customMsg.trim()
-                  : 'Request failed with status ${response.statusCode}';
-            } else {
-              final extractedMsg = _extractErrorMessage(response.data);
-              if (extractedMsg != null && extractedMsg.trim().isNotEmpty) {
-                errorMsg = extractedMsg.trim();
-              } else if (response.statusMessage != null &&
-                  response.statusMessage!.trim().isNotEmpty) {
-                errorMsg = response.statusMessage!.trim();
-              } else {
-                // Fallback error message based on status code
-                if (response.statusCode == 401) {
-                  errorMsg = 'Unauthorized. Please login again.';
-                } else if (response.statusCode == 403) {
-                  errorMsg = 'Access forbidden. You do not have permission.';
-                } else if (response.statusCode == 404) {
-                  errorMsg = 'Resource not found.';
-                } else if (response.statusCode == 500) {
-                  errorMsg = 'Server error. Please try again later.';
-                } else {
-                  errorMsg =
-                      'Request failed with status ${response.statusCode}';
-                }
-              }
-            }
-
-            errorMsg = _finalizeErrorMessage(errorMsg,
-                statusCode: response.statusCode);
-
-            // Log error response
-            _logError(
-              error: errorMsg,
-              url: url,
-              statusCode: response.statusCode,
-            );
-
-            if (resultOverlay && _globalErrorOverlayEnabled) {
-              LoadingStuff.showError(errorMsg);
-            }
-            return _failure<T>(
-              errorMsg,
-              url: url,
-              statusCode: response.statusCode,
-              body: response.data,
-            );
-          }
-        } on dio.DioException catch (e) {
-          if (shouldShowLoader) EasyLoading.dismiss();
-          String msg;
-          bool shouldRetry = false;
-          if (e.type == dio.DioExceptionType.connectionTimeout ||
-              e.type == dio.DioExceptionType.sendTimeout ||
-              e.type == dio.DioExceptionType.receiveTimeout) {
-            if (!timeoutToken.isCancelled) {
-              timeoutToken.cancel('Request timeout');
-            }
-            msg = CustomExceptionHandlers(
-                    error: ApiNotRespondingException('Request timeout', url))
-                .getExceptionString();
-            shouldRetry = attempt < effectiveMaxRetries;
-            msg = _finalizeErrorMessage(msg);
-            _logError(
-              error: msg,
-              url: url,
-              statusCode: null,
-            );
-          } else if (e.type == dio.DioExceptionType.connectionError) {
-            msg = CustomExceptionHandlers(
-                    error:
-                        FetchDataException(e.message ?? 'Network error', url))
-                .getExceptionString();
-            if (msg.isEmpty) {
-              msg =
-                  'Unable to connect to server. Please check your connection.';
-            }
-            shouldRetry = attempt < effectiveMaxRetries;
-            msg = _finalizeErrorMessage(msg);
-            _logError(
-              error: msg,
-              url: url,
-              statusCode: null,
-            );
-          } else if (e.type == dio.DioExceptionType.badResponse) {
-            if (_customErrorHandler != null &&
-                _asStringKeyedMap(e.response?.data) != null) {
-              final customMsg = _customErrorHandler!(
-                  _asStringKeyedMap(e.response?.data)!,
-                  e.response?.statusCode,
-                  url);
-              // Ensure custom error handler doesn't return empty string
-              msg = (customMsg.trim().isNotEmpty)
-                  ? customMsg.trim()
-                  : 'Request failed (Status: ${e.response?.statusCode ?? 'unknown'})';
-            } else {
-              final extractedMsg = _extractErrorMessage(e.response?.data);
-              if (extractedMsg != null && extractedMsg.trim().isNotEmpty) {
-                msg = extractedMsg.trim();
-              } else {
-                final defaultMsg = (e.message?.trim().isNotEmpty == true)
-                    ? e.message!.trim()
-                    : 'Bad request';
-                msg = CustomExceptionHandlers(
-                        error: BadRequestException(defaultMsg, url))
-                    .getExceptionString();
-              }
-            }
-            // Ensure error message is not empty
-            if (msg.trim().isEmpty) {
-              msg =
-                  'Request failed (Status: ${e.response?.statusCode ?? 'unknown'})';
-            }
-            msg =
-                _finalizeErrorMessage(msg, statusCode: e.response?.statusCode);
-            _logError(
-              error: msg,
-              url: url,
-              statusCode: e.response?.statusCode,
-            );
-          } else if (e.type == dio.DioExceptionType.cancel) {
-            final timeoutCancel =
-                timeoutToken.cancelError?.message == 'Request timeout' ||
-                    (e.message?.toLowerCase().contains('timeout') ?? false);
-            if (timeoutCancel) {
-              msg = 'Request timeout';
-              shouldRetry = attempt < effectiveMaxRetries;
-            } else {
-              msg = 'Request was cancelled.';
-            }
-            msg = _finalizeErrorMessage(msg);
-            _logError(
-              error: msg,
-              url: url,
-              statusCode: null,
-            );
-          } else {
-            msg = CustomExceptionHandlers(
-                    error:
-                        FetchDataException(e.message ?? 'Network error', url))
-                .getExceptionString();
-            // Ensure error message is not empty
-            if (msg.isEmpty) {
-              msg =
-                  'Unable to connect to server. Please check your connection.';
-            }
-            msg = _finalizeErrorMessage(msg);
-            _logError(
-              error: msg,
-              url: url,
-              statusCode: null,
-            );
-          }
-          if (_customLogger != null) {
-            _customLogger!(e, e.stackTrace);
-          }
-          if (shouldRetry) {
-            attempt++;
-            _logWarning(
-                message:
-                    'Retrying request (attempt $attempt/$effectiveMaxRetries)...',
-                url: url);
-            await Future.delayed(effectiveRetryDelay);
-            continue;
-          }
-          if (resultOverlay && _globalErrorOverlayEnabled) {
-            LoadingStuff.showError(msg);
-          }
-          return _failure<T>(
-            msg,
-            url: url,
-            statusCode: e.response?.statusCode,
-            body: e.response?.data,
-          );
-        } on SocketException catch (e) {
-          if (shouldShowLoader) EasyLoading.dismiss();
-          var msg = CustomExceptionHandlers(error: e).getExceptionString();
-          // Ensure error message is not empty
-          if (msg.isEmpty) {
-            msg =
-                'Network error: Unable to connect to server. Please check your internet connection.';
-          }
-          msg = _finalizeErrorMessage(msg);
-          _logError(
-            error: msg,
-            url: url,
-            statusCode: null,
-          );
-          if (_customLogger != null) {
-            _customLogger!(e, null);
-          }
-          if (attempt < effectiveMaxRetries) {
-            attempt++;
-            _logWarning(
-                message:
-                    'Retrying request (attempt $attempt/$effectiveMaxRetries)...',
-                url: url);
-            await Future.delayed(effectiveRetryDelay);
-            continue;
-          }
-          if (resultOverlay && _globalErrorOverlayEnabled) {
-            LoadingStuff.showError(msg);
-          }
-          return _failure<T>(msg, url: url);
-        } on AppException catch (e) {
-          if (shouldShowLoader) EasyLoading.dismiss();
-          var msg = CustomExceptionHandlers(error: e).getExceptionString();
-          // Ensure error message is not empty
-          if (msg.isEmpty) {
-            msg = 'An error occurred while processing your request.';
-          }
-          msg = _finalizeErrorMessage(msg);
-          _logError(
-            error: msg,
-            url: url,
-            statusCode: null,
-          );
-          if (_customLogger != null) {
-            _customLogger!(e, null);
-          }
-          final timedOut = e is ApiNotRespondingException;
-          if (timedOut && attempt < effectiveMaxRetries) {
-            attempt++;
-            _logWarning(
-                message:
-                    'Retrying request (attempt $attempt/$effectiveMaxRetries)...',
-                url: url);
-            await Future.delayed(effectiveRetryDelay);
-            continue;
-          }
-          if (resultOverlay && _globalErrorOverlayEnabled) {
-            LoadingStuff.showError(msg);
-          }
-          return _failure<T>(msg, url: url);
-        } catch (e, stack) {
-          if (shouldShowLoader) EasyLoading.dismiss();
-          var msg = CustomExceptionHandlers(error: e).getExceptionString();
-          // Ensure error message is not empty
-          if (msg.isEmpty) {
-            msg = 'An unexpected error occurred: ${e.toString()}';
-          }
-          msg = _finalizeErrorMessage(msg);
-          _logError(
-            error: msg,
-            url: url,
-            statusCode: null,
-          );
-          if (_customLogger != null) {
-            _customLogger!(e, stack);
-          }
-          if (resultOverlay && _globalErrorOverlayEnabled) {
-            LoadingStuff.showError(msg);
-          }
-          return _failure<T>(msg, url: url);
-        }
-      }
-    } finally {
-      // Per-call interceptors live on a cloned client and never touch [_dio].
-    }
+    return outcome.data as T;
   }
 
   /// Batch request support: send multiple requests in parallel.
-  /// Each item in [requests] is a map of parameters for the send method.
-  /// Returns a list of results in the same order.
-  /// Optionally, set [maxRetries] and [retryDelay] for exponential backoff on transient errors.
   static Future<List<Either<String, T>>> batch<T extends Object?>(
     List<Map<String, dynamic>> requests, {
     int maxRetries = 0,
@@ -1667,15 +1045,26 @@ class OneRequest {
             loader: params['loader'] ?? true,
             resultOverlay: params['resultOverlay'] ?? true,
             cancelToken: params['cancelToken'],
+            cancelKey: params['cancelKey'] as String?,
+            cancelPrevious: params['cancelPrevious'] == true,
             interceptors: params['interceptors'],
             maxRetries: itemRetries > 0 ? 0 : params['maxRetries'],
             retryDelay: params['retryDelay'] ?? retryDelay,
             useCache: params['useCache'],
+            cacheStrategy: params['cacheStrategy'] as CacheStrategy?,
+            cacheTtl: params['cacheTtl'] as Duration?,
+            onCacheRevalidated:
+                params['onCacheRevalidated'] as void Function(T data)?,
+            onSendProgress: params['onSendProgress'] as dio.ProgressCallback?,
+            onReceiveProgress:
+                params['onReceiveProgress'] as dio.ProgressCallback?,
+            parser: params['parser'] as T Function(dynamic data)?,
+            queueIfOffline: params['queueIfOffline'] == true,
           );
           final errorText = result.leftOrNull();
           if (errorText == null ||
               attempt >= itemRetries ||
-              !_isTransientError(errorText)) {
+              !isTransientError(errorText)) {
             return result;
           }
         } catch (e) {
@@ -1694,7 +1083,880 @@ class OneRequest {
     return Future.wait(requests.map(runWithRetry));
   }
 
-  // Helper to extract error message from various response formats
+  // ---------------------------------------------------------------------------
+  // Internal HTTP pipeline
+  // ---------------------------------------------------------------------------
+
+  String _finalizeError(String message, {int? statusCode}) =>
+      finalizeErrorMessage(
+        message,
+        sanitizeErrorMessages: _config.sanitizeErrorMessages,
+        maxErrorMessageLength: _config.maxErrorMessageLength,
+        showStatusCodeInError: _config.showStatusCodeInError,
+        statusCode: statusCode,
+      );
+
+  _HttpOutcome<T> _transformData<T>(
+    dynamic rawData, {
+    required bool unwrap,
+    required T Function(dynamic data)? parser,
+    required String url,
+    int? statusCode,
+  }) {
+    try {
+      dynamic processed = rawData;
+      if (unwrap) {
+        processed = unwrapPayload(processed);
+      }
+      if (parser != null) {
+        return _HttpOutcome.success(parser(processed));
+      }
+      return _HttpOutcome.success(processed as T);
+    } catch (e, stack) {
+      final msg = _finalizeError(
+        'Failed to parse response: $e',
+        statusCode: statusCode,
+      );
+      RequestLogger.logError(
+        enabled: _config.errorLoggerEnabled,
+        error: msg,
+        url: url,
+        statusCode: statusCode,
+      );
+      _config.customLogger?.call(e, stack);
+      return _failure<T>(
+        msg,
+        url: url,
+        statusCode: statusCode,
+        code: 'PARSE_ERROR',
+      );
+    }
+  }
+
+  Future<_HttpOutcome<T>> _httpequest<T extends Object?>({
+    Map<String, dynamic>? body,
+    Map<String, dynamic>? queryParameters,
+    bool formData = false,
+    ResponseType responsetype = ResponseType.json,
+    required String url,
+    required RequestType method,
+    Map<String, String>? header,
+    int? maxRedirects,
+    ContentType contentType = ContentType.json,
+    int? timeout,
+    dio.Options? options,
+    bool innderData = false,
+    bool unwrap = false,
+    bool loader = true,
+    bool resultOverlay = true,
+    dio.CancelToken? cancelToken,
+    String? cancelKey,
+    bool cancelPrevious = false,
+    List<dio.Interceptor>? interceptors,
+    int? maxRetries,
+    Duration? retryDelay,
+    bool? useCache,
+    CacheStrategy? cacheStrategy,
+    Duration? cacheTtl,
+    void Function(T data)? onCacheRevalidated,
+    dio.ProgressCallback? onSendProgress,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+    bool queueIfOffline = false,
+  }) async {
+    final int effectiveTimeout = timeout ?? _config.defaultTimeoutSeconds;
+    final int effectiveMaxRetries = maxRetries ?? _config.defaultMaxRetries;
+    final Duration effectiveRetryDelay =
+        retryDelay ?? _config.defaultRetryDelay;
+    final int effectiveMaxRedirects =
+        maxRedirects ?? _config.defaultMaxRedirects;
+    final bool effectiveUseCache = useCache ?? _config.defaultUseCache;
+    final Duration? effectiveCacheTtl = cacheTtl ?? _config.defaultCacheTtl;
+
+    final bool isGet = method == RequestType.GET;
+    final CacheStrategy effectiveCacheStrategy = isGet
+        ? (cacheStrategy ??
+            (effectiveUseCache
+                ? _config.defaultCacheStrategy
+                : CacheStrategy.networkOnly))
+        : CacheStrategy.networkOnly;
+
+    url = resolveRequestUrl(url, baseUrl: _effectiveBaseUrl);
+
+    // Merge: configure headers -> instance headers -> per-request (last wins)
+    Map<String, String> finalHeaders = {
+      ..._effectiveHeaders,
+      if (header != null) ...header,
+    };
+
+    if (finalHeaders.isEmpty) {
+      finalHeaders = {
+        if (!formData) 'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      };
+    } else {
+      if (!formData) {
+        finalHeaders.putIfAbsent('Content-Type', () => 'application/json');
+      }
+      finalHeaders.putIfAbsent('Accept', () => 'application/json');
+    }
+
+    RequestLogger.logRequest(
+      enabled: _config.loggerEnabled,
+      authHeaderName: _config.authHeaderName,
+      method: method.value,
+      url: url,
+      headers: finalHeaders,
+      queryParameters: queryParameters,
+      body: body,
+      formData: formData,
+    );
+
+    // Cache key resolution for GET requests
+    String? cacheKey;
+    if (isGet && effectiveCacheStrategy != CacheStrategy.networkOnly) {
+      final cacheHeaders = Map<String, String>.from(finalHeaders);
+      if (_authInterceptor != null &&
+          headerValue(cacheHeaders, _config.authHeaderName) == null) {
+        final token = await _authInterceptor!.getAccessToken();
+        if (token != null && token.isNotEmpty) {
+          cacheHeaders[_config.authHeaderName] =
+              '${_authInterceptor!.headerPrefix}$token';
+        }
+      }
+      cacheKey = _cache.buildKey(
+        url,
+        queryParameters,
+        cacheHeaders,
+        authHeaderName: _config.authHeaderName,
+      );
+    }
+
+    // Pre-network cache strategies
+    if (isGet && cacheKey != null) {
+      if (effectiveCacheStrategy == CacheStrategy.cacheFirst) {
+        final hit = _cache.get(cacheKey, allowStale: false);
+        if (hit != null) {
+          return _transformData<T>(
+            hit.value,
+            unwrap: unwrap,
+            parser: parser,
+            url: url,
+          );
+        }
+      } else if (effectiveCacheStrategy == CacheStrategy.cacheOnly) {
+        final hit = _cache.get(cacheKey, allowStale: false);
+        if (hit != null) {
+          return _transformData<T>(
+            hit.value,
+            unwrap: unwrap,
+            parser: parser,
+            url: url,
+          );
+        }
+        final msg = _finalizeError('No cached response available for $url');
+        return _failure<T>(msg, url: url, code: 'CACHE_MISS');
+      } else if (effectiveCacheStrategy == CacheStrategy.staleWhileRevalidate) {
+        final hit = _cache.get(cacheKey, allowStale: true);
+        if (hit != null) {
+          final transformed = _transformData<T>(
+            hit.value,
+            unwrap: unwrap,
+            parser: parser,
+            url: url,
+          );
+          unawaited(
+            _executeNetwork<T>(
+              url: url,
+              method: method,
+              body: body,
+              queryParameters: queryParameters,
+              formData: formData,
+              responsetype: responsetype,
+              finalHeaders: finalHeaders,
+              effectiveMaxRedirects: effectiveMaxRedirects,
+              contentType: contentType,
+              effectiveTimeout: effectiveTimeout,
+              options: options,
+              innderData: innderData,
+              unwrap: unwrap,
+              loader: false,
+              resultOverlay: false,
+              cancelToken: cancelToken,
+              cancelKey: null,
+              cancelPrevious: false,
+              interceptors: interceptors,
+              effectiveMaxRetries: effectiveMaxRetries,
+              effectiveRetryDelay: effectiveRetryDelay,
+              cacheKey: cacheKey,
+              writeToCache: true,
+              effectiveCacheTtl: effectiveCacheTtl,
+              onSendProgress: onSendProgress,
+              onReceiveProgress: onReceiveProgress,
+              parser: parser,
+            ).then((fresh) {
+              if (!fresh.isFailure && onCacheRevalidated != null) {
+                onCacheRevalidated(fresh.data as T);
+              }
+            }),
+          );
+          return transformed;
+        }
+      }
+    }
+
+    // Offline queue short-circuit when connectivity is known offline
+    final bool canQueueOffline =
+        queueIfOffline && OfflineQueue.instance.isEnabled;
+    if (canQueueOffline &&
+        ConnectivityWatch.isEnabled &&
+        !ConnectivityWatch.instance.status.online) {
+      await _enqueueOffline(
+        url: url,
+        method: method,
+        body: body,
+        queryParameters: queryParameters,
+        header: header,
+        contentType: contentType,
+        responseType: responsetype,
+        innerData: innderData,
+      );
+      const msg = 'Device is offline. Request queued for replay.';
+      return _failure<T>(
+        msg,
+        url: url,
+        code: 'QUEUED_OFFLINE',
+        isNetworkFailure: true,
+      );
+    }
+
+    final bool shouldWriteCache = isGet &&
+        cacheKey != null &&
+        effectiveCacheStrategy != CacheStrategy.networkOnly &&
+        effectiveCacheStrategy != CacheStrategy.cacheOnly;
+
+    final outcome = await _executeNetwork<T>(
+      url: url,
+      method: method,
+      body: body,
+      queryParameters: queryParameters,
+      formData: formData,
+      responsetype: responsetype,
+      finalHeaders: finalHeaders,
+      effectiveMaxRedirects: effectiveMaxRedirects,
+      contentType: contentType,
+      effectiveTimeout: effectiveTimeout,
+      options: options,
+      innderData: innderData,
+      unwrap: unwrap,
+      loader: loader,
+      resultOverlay: resultOverlay,
+      cancelToken: cancelToken,
+      cancelKey: cancelKey,
+      cancelPrevious: cancelPrevious,
+      interceptors: interceptors,
+      effectiveMaxRetries: effectiveMaxRetries,
+      effectiveRetryDelay: effectiveRetryDelay,
+      cacheKey: cacheKey,
+      writeToCache: shouldWriteCache,
+      effectiveCacheTtl: effectiveCacheTtl,
+      onSendProgress: onSendProgress,
+      onReceiveProgress: onReceiveProgress,
+      parser: parser,
+    );
+
+    // networkFirst fallback on failure
+    if (outcome.isFailure &&
+        isGet &&
+        cacheKey != null &&
+        effectiveCacheStrategy == CacheStrategy.networkFirst) {
+      final fallbackHit = _cache.get(cacheKey, allowStale: true);
+      if (fallbackHit != null) {
+        return _transformData<T>(
+          fallbackHit.value,
+          unwrap: unwrap,
+          parser: parser,
+          url: url,
+        );
+      }
+    }
+
+    // Enqueue on network failure when queueIfOffline is opted in
+    if (outcome.isFailure && outcome.isNetworkFailure && canQueueOffline) {
+      await _enqueueOffline(
+        url: url,
+        method: method,
+        body: body,
+        queryParameters: queryParameters,
+        header: header,
+        contentType: contentType,
+        responseType: responsetype,
+        innerData: innderData,
+      );
+    }
+
+    return outcome;
+  }
+
+  Future<void> _enqueueOffline({
+    required String url,
+    required RequestType method,
+    Map<String, dynamic>? body,
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? header,
+    required ContentType contentType,
+    required ResponseType responseType,
+    required bool innerData,
+  }) async {
+    await OfflineQueue.instance.enqueue(
+      QueuedRequest(
+        id: OfflineQueue.instance.nextId(),
+        url: url,
+        method: method,
+        body: body,
+        queryParameters: queryParameters,
+        header: header,
+        contentType: contentType,
+        responseType: responseType,
+        innerData: innerData,
+      ),
+    );
+  }
+
+  Future<_HttpOutcome<T>> _executeNetwork<T extends Object?>({
+    required String url,
+    required RequestType method,
+    Map<String, dynamic>? body,
+    Map<String, dynamic>? queryParameters,
+    required bool formData,
+    required ResponseType responsetype,
+    required Map<String, String> finalHeaders,
+    required int effectiveMaxRedirects,
+    required ContentType contentType,
+    required int effectiveTimeout,
+    dio.Options? options,
+    required bool innderData,
+    required bool unwrap,
+    required bool loader,
+    required bool resultOverlay,
+    dio.CancelToken? cancelToken,
+    String? cancelKey,
+    required bool cancelPrevious,
+    List<dio.Interceptor>? interceptors,
+    required int effectiveMaxRetries,
+    required Duration effectiveRetryDelay,
+    required String? cacheKey,
+    required bool writeToCache,
+    required Duration? effectiveCacheTtl,
+    dio.ProgressCallback? onSendProgress,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+  }) async {
+    final startTime = DateTime.now();
+    final r = _dioForCall(interceptors);
+
+    // Keyed & user cancellation wiring
+    final requestCancelToken = dio.CancelToken();
+    if (cancelKey != null) {
+      _cancellation.register(
+        cancelKey,
+        requestCancelToken,
+        cancelPrevious: cancelPrevious,
+      );
+    }
+    if (cancelToken != null) {
+      if (cancelToken.isCancelled) {
+        requestCancelToken.cancel(cancelToken.cancelError?.message);
+      } else {
+        cancelToken.whenCancel.then((_) {
+          if (!requestCancelToken.isCancelled) {
+            requestCancelToken.cancel(cancelToken.cancelError?.message);
+          }
+        });
+      }
+    }
+
+    final shouldShowLoader = loader && _config.globalLoaderEnabled;
+    final shouldShowOverlay = resultOverlay &&
+        (_config.globalErrorOverlayEnabled ||
+            _config.globalSuccessOverlayEnabled);
+    if (shouldShowLoader || shouldShowOverlay) {
+      _ensureLoadingConfig();
+    }
+    if (shouldShowLoader) {
+      LoadingStuff.loading();
+    }
+
+    int attempt = 0;
+    int redirectsFollowed = 0;
+    final timeoutDuration = Duration(seconds: effectiveTimeout);
+
+    try {
+      while (true) {
+        final timeoutToken = dio.CancelToken();
+        if (requestCancelToken.isCancelled) {
+          timeoutToken.cancel(requestCancelToken.cancelError?.message);
+        } else {
+          requestCancelToken.whenCancel.then((_) {
+            if (!timeoutToken.isCancelled) {
+              timeoutToken.cancel(requestCancelToken.cancelError?.message);
+            }
+          });
+        }
+
+        try {
+          final dio.Response response = await r
+              .request(
+            url,
+            data: formData && body != null ? dio.FormData.fromMap(body) : body,
+            queryParameters: queryParameters,
+            onSendProgress: onSendProgress,
+            onReceiveProgress: onReceiveProgress,
+            options: options ??
+                dio.Options(
+                  contentType: formData ? null : contentType.value,
+                  responseType: responsetype.value,
+                  followRedirects: effectiveMaxRedirects > 0,
+                  method: method.value,
+                  headers: finalHeaders,
+                  maxRedirects:
+                      effectiveMaxRedirects > 0 ? effectiveMaxRedirects : 0,
+                  sendTimeout: timeoutDuration,
+                  receiveTimeout: timeoutDuration,
+                  connectTimeout: kIsWeb ? null : timeoutDuration,
+                  validateStatus: (status) => true,
+                ),
+            cancelToken: timeoutToken,
+          )
+              .timeout(
+            timeoutDuration,
+            onTimeout: () {
+              if (!timeoutToken.isCancelled) {
+                timeoutToken.cancel('Request timeout');
+              }
+              RequestLogger.logError(
+                enabled: _config.errorLoggerEnabled,
+                error: 'Request timeout after ${effectiveTimeout}s',
+                url: url,
+                statusCode: null,
+              );
+              throw ApiNotRespondingException('Request timeout', url);
+            },
+          );
+
+          final duration = DateTime.now().difference(startTime);
+
+          if (shouldShowLoader) {
+            EasyLoading.dismiss();
+          }
+
+          if ([200, 201, 202, 203, 204].contains(response.statusCode)) {
+            final dynamic responseJson = response.data;
+
+            RequestLogger.logResponse(
+              enabled: _config.responseLoggerEnabled,
+              statusCode: response.statusCode,
+              statusMessage: response.statusMessage,
+              data: responseJson,
+              url: url,
+              duration: duration,
+            );
+
+            if (innderData) {
+              try {
+                if (responseJson is Map &&
+                    responseJson['data'] != null &&
+                    responseJson['data'] != '') {
+                  final inner = responseJson['data'];
+                  final parsed = _transformData<T>(
+                    inner,
+                    unwrap: unwrap,
+                    parser: parser,
+                    url: url,
+                    statusCode: response.statusCode,
+                  );
+                  if (!parsed.isFailure && writeToCache && cacheKey != null) {
+                    _cache.put(cacheKey, inner, ttl: effectiveCacheTtl);
+                  }
+                  if (parsed.isFailure &&
+                      resultOverlay &&
+                      _config.globalErrorOverlayEnabled) {
+                    LoadingStuff.showError(parsed.error!);
+                  }
+                  return parsed;
+                } else {
+                  if (resultOverlay &&
+                      _config.globalSuccessOverlayEnabled &&
+                      responseJson is Map &&
+                      responseJson['message'] != null) {
+                    EasyLoading.showSuccess(responseJson['message'].toString());
+                  }
+                  return _failure<T>(
+                    responseJson.toString(),
+                    url: url,
+                    statusCode: response.statusCode,
+                    body: responseJson,
+                  );
+                }
+              } catch (e) {
+                final msg =
+                    CustomExceptionHandlers(error: e).getExceptionString();
+                RequestLogger.logError(
+                  enabled: _config.errorLoggerEnabled,
+                  error: msg,
+                  url: url,
+                  statusCode: response.statusCode,
+                );
+                if (resultOverlay && _config.globalErrorOverlayEnabled) {
+                  LoadingStuff.showError(msg);
+                }
+                return _failure<T>(
+                  msg,
+                  url: url,
+                  statusCode: response.statusCode,
+                );
+              }
+            }
+
+            final parsed = _transformData<T>(
+              responseJson,
+              unwrap: unwrap,
+              parser: parser,
+              url: url,
+              statusCode: response.statusCode,
+            );
+            if (parsed.isFailure) {
+              if (resultOverlay && _config.globalErrorOverlayEnabled) {
+                LoadingStuff.showError(parsed.error!);
+              }
+              return parsed;
+            }
+            if (resultOverlay && _config.globalSuccessOverlayEnabled) {
+              EasyLoading.showSuccess(
+                response.statusMessage?.toString() ?? 'Success',
+              );
+            }
+            if (writeToCache && cacheKey != null) {
+              _cache.put(cacheKey, responseJson, ttl: effectiveCacheTtl);
+            }
+            return parsed;
+          } else {
+            String errorMsg;
+
+            if (response.statusCode != null &&
+                response.statusCode! >= 300 &&
+                response.statusCode! < 400) {
+              RequestLogger.logResponse(
+                enabled: _config.responseLoggerEnabled,
+                statusCode: response.statusCode,
+                statusMessage: response.statusMessage,
+                data: response.data,
+                url: url,
+                duration: duration,
+              );
+
+              final String? location = response.headers.value('location') ??
+                  response.headers.value('Location');
+              if (location != null) {
+                RequestLogger.logInfo(
+                  enabled: _config.responseLoggerEnabled,
+                  message: 'Redirect detected: $url → $location',
+                  url: url,
+                );
+                if (effectiveMaxRedirects > 0 &&
+                    redirectsFollowed < effectiveMaxRedirects) {
+                  RequestLogger.logInfo(
+                    enabled: _config.responseLoggerEnabled,
+                    message: 'Following redirect to: $location',
+                    url: location,
+                  );
+                  url = Uri.parse(url).resolve(location).toString();
+                  redirectsFollowed++;
+                  continue;
+                } else {
+                  errorMsg =
+                      'Redirect not followed. Please check URL: $url (Status: ${response.statusCode})';
+                }
+              } else {
+                errorMsg =
+                    'Redirect ${response.statusCode} but no location header found';
+              }
+            } else if (_config.customErrorHandler != null &&
+                asStringKeyedMap(response.data) != null) {
+              final customMsg = _config.customErrorHandler!(
+                asStringKeyedMap(response.data)!,
+                response.statusCode,
+                url,
+              );
+              errorMsg = customMsg.trim().isNotEmpty
+                  ? customMsg.trim()
+                  : 'Request failed with status ${response.statusCode}';
+            } else {
+              final extractedMsg = _extractErrorMessage(response.data);
+              if (extractedMsg != null && extractedMsg.trim().isNotEmpty) {
+                errorMsg = extractedMsg.trim();
+              } else if (response.statusMessage != null &&
+                  response.statusMessage!.trim().isNotEmpty) {
+                errorMsg = response.statusMessage!.trim();
+              } else {
+                if (response.statusCode == 401) {
+                  errorMsg = 'Unauthorized. Please login again.';
+                } else if (response.statusCode == 403) {
+                  errorMsg = 'Access forbidden. You do not have permission.';
+                } else if (response.statusCode == 404) {
+                  errorMsg = 'Resource not found.';
+                } else if (response.statusCode == 500) {
+                  errorMsg = 'Server error. Please try again later.';
+                } else {
+                  errorMsg =
+                      'Request failed with status ${response.statusCode}';
+                }
+              }
+            }
+
+            errorMsg =
+                _finalizeError(errorMsg, statusCode: response.statusCode);
+
+            RequestLogger.logError(
+              enabled: _config.errorLoggerEnabled,
+              error: errorMsg,
+              url: url,
+              statusCode: response.statusCode,
+            );
+
+            if (resultOverlay && _config.globalErrorOverlayEnabled) {
+              LoadingStuff.showError(errorMsg);
+            }
+            return _failure<T>(
+              errorMsg,
+              url: url,
+              statusCode: response.statusCode,
+              body: response.data,
+            );
+          }
+        } on dio.DioException catch (e) {
+          if (shouldShowLoader) EasyLoading.dismiss();
+          String msg;
+          bool shouldRetry = false;
+          bool isNetFailure = false;
+
+          if (e.type == dio.DioExceptionType.connectionTimeout ||
+              e.type == dio.DioExceptionType.sendTimeout ||
+              e.type == dio.DioExceptionType.receiveTimeout) {
+            if (!timeoutToken.isCancelled) {
+              timeoutToken.cancel('Request timeout');
+            }
+            msg = CustomExceptionHandlers(
+              error: ApiNotRespondingException('Request timeout', url),
+            ).getExceptionString();
+            shouldRetry = attempt < effectiveMaxRetries;
+            msg = _finalizeError(msg);
+            RequestLogger.logError(
+              enabled: _config.errorLoggerEnabled,
+              error: msg,
+              url: url,
+              statusCode: null,
+            );
+          } else if (e.type == dio.DioExceptionType.connectionError) {
+            isNetFailure = true;
+            msg = CustomExceptionHandlers(
+              error: FetchDataException(e.message ?? 'Network error', url),
+            ).getExceptionString();
+            if (msg.isEmpty) {
+              msg =
+                  'Unable to connect to server. Please check your connection.';
+            }
+            shouldRetry = attempt < effectiveMaxRetries;
+            msg = _finalizeError(msg);
+            RequestLogger.logError(
+              enabled: _config.errorLoggerEnabled,
+              error: msg,
+              url: url,
+              statusCode: null,
+            );
+          } else if (e.type == dio.DioExceptionType.badResponse) {
+            if (_config.customErrorHandler != null &&
+                asStringKeyedMap(e.response?.data) != null) {
+              final customMsg = _config.customErrorHandler!(
+                asStringKeyedMap(e.response?.data)!,
+                e.response?.statusCode,
+                url,
+              );
+              msg = customMsg.trim().isNotEmpty
+                  ? customMsg.trim()
+                  : 'Request failed (Status: ${e.response?.statusCode ?? 'unknown'})';
+            } else {
+              final extractedMsg = _extractErrorMessage(e.response?.data);
+              if (extractedMsg != null && extractedMsg.trim().isNotEmpty) {
+                msg = extractedMsg.trim();
+              } else {
+                final defaultMsg = (e.message?.trim().isNotEmpty == true)
+                    ? e.message!.trim()
+                    : 'Bad request';
+                msg = CustomExceptionHandlers(
+                  error: BadRequestException(defaultMsg, url),
+                ).getExceptionString();
+              }
+            }
+            if (msg.trim().isEmpty) {
+              msg =
+                  'Request failed (Status: ${e.response?.statusCode ?? 'unknown'})';
+            }
+            msg = _finalizeError(msg, statusCode: e.response?.statusCode);
+            RequestLogger.logError(
+              enabled: _config.errorLoggerEnabled,
+              error: msg,
+              url: url,
+              statusCode: e.response?.statusCode,
+            );
+          } else if (e.type == dio.DioExceptionType.cancel) {
+            final userCancelled = requestCancelToken.isCancelled;
+            final timeoutCancel = !userCancelled &&
+                (timeoutToken.cancelError?.message == 'Request timeout' ||
+                    (e.message?.toLowerCase().contains('timeout') ?? false));
+            if (timeoutCancel) {
+              msg = 'Request timeout';
+              shouldRetry = attempt < effectiveMaxRetries;
+            } else {
+              msg = 'Request was cancelled.';
+            }
+            msg = _finalizeError(msg);
+            RequestLogger.logError(
+              enabled: _config.errorLoggerEnabled,
+              error: msg,
+              url: url,
+              statusCode: null,
+            );
+          } else {
+            msg = CustomExceptionHandlers(
+              error: FetchDataException(e.message ?? 'Network error', url),
+            ).getExceptionString();
+            if (msg.isEmpty) {
+              msg =
+                  'Unable to connect to server. Please check your connection.';
+            }
+            msg = _finalizeError(msg);
+            RequestLogger.logError(
+              enabled: _config.errorLoggerEnabled,
+              error: msg,
+              url: url,
+              statusCode: null,
+            );
+          }
+
+          _config.customLogger?.call(e, e.stackTrace);
+
+          if (shouldRetry && !requestCancelToken.isCancelled) {
+            attempt++;
+            RequestLogger.logWarning(
+              enabled: _config.errorLoggerEnabled,
+              message:
+                  'Retrying request (attempt $attempt/$effectiveMaxRetries)...',
+              url: url,
+            );
+            await Future.delayed(effectiveRetryDelay);
+            continue;
+          }
+          if (resultOverlay && _config.globalErrorOverlayEnabled) {
+            LoadingStuff.showError(msg);
+          }
+          return _failure<T>(
+            msg,
+            url: url,
+            statusCode: e.response?.statusCode,
+            body: e.response?.data,
+            isNetworkFailure: isNetFailure,
+          );
+        } on SocketException catch (e) {
+          if (shouldShowLoader) EasyLoading.dismiss();
+          var msg = CustomExceptionHandlers(error: e).getExceptionString();
+          if (msg.isEmpty) {
+            msg =
+                'Network error: Unable to connect to server. Please check your internet connection.';
+          }
+          msg = _finalizeError(msg);
+          RequestLogger.logError(
+            enabled: _config.errorLoggerEnabled,
+            error: msg,
+            url: url,
+            statusCode: null,
+          );
+          _config.customLogger?.call(e, null);
+          if (attempt < effectiveMaxRetries &&
+              !requestCancelToken.isCancelled) {
+            attempt++;
+            RequestLogger.logWarning(
+              enabled: _config.errorLoggerEnabled,
+              message:
+                  'Retrying request (attempt $attempt/$effectiveMaxRetries)...',
+              url: url,
+            );
+            await Future.delayed(effectiveRetryDelay);
+            continue;
+          }
+          if (resultOverlay && _config.globalErrorOverlayEnabled) {
+            LoadingStuff.showError(msg);
+          }
+          return _failure<T>(msg, url: url, isNetworkFailure: true);
+        } on AppException catch (e) {
+          if (shouldShowLoader) EasyLoading.dismiss();
+          var msg = CustomExceptionHandlers(error: e).getExceptionString();
+          if (msg.isEmpty) {
+            msg = 'An error occurred while processing your request.';
+          }
+          msg = _finalizeError(msg);
+          RequestLogger.logError(
+            enabled: _config.errorLoggerEnabled,
+            error: msg,
+            url: url,
+            statusCode: null,
+          );
+          _config.customLogger?.call(e, null);
+          final timedOut = e is ApiNotRespondingException;
+          if (timedOut &&
+              attempt < effectiveMaxRetries &&
+              !requestCancelToken.isCancelled) {
+            attempt++;
+            RequestLogger.logWarning(
+              enabled: _config.errorLoggerEnabled,
+              message:
+                  'Retrying request (attempt $attempt/$effectiveMaxRetries)...',
+              url: url,
+            );
+            await Future.delayed(effectiveRetryDelay);
+            continue;
+          }
+          if (resultOverlay && _config.globalErrorOverlayEnabled) {
+            LoadingStuff.showError(msg);
+          }
+          return _failure<T>(msg, url: url);
+        } catch (e, stack) {
+          if (shouldShowLoader) EasyLoading.dismiss();
+          var msg = CustomExceptionHandlers(error: e).getExceptionString();
+          if (msg.isEmpty) {
+            msg = 'An unexpected error occurred: ${e.toString()}';
+          }
+          msg = _finalizeError(msg);
+          RequestLogger.logError(
+            enabled: _config.errorLoggerEnabled,
+            error: msg,
+            url: url,
+            statusCode: null,
+          );
+          _config.customLogger?.call(e, stack);
+          if (resultOverlay && _config.globalErrorOverlayEnabled) {
+            LoadingStuff.showError(msg);
+          }
+          return _failure<T>(msg, url: url);
+        }
+      }
+    } finally {
+      if (cancelKey != null) {
+        _cancellation.unregister(cancelKey, requestCancelToken);
+      }
+    }
+  }
+
   String? _extractErrorMessage(dynamic data) => RestErrorParser.fromData(data);
 
   dio.Dio _dioForCall(List<dio.Interceptor>? extra) {
@@ -1717,127 +1979,21 @@ class OneRequest {
     String? url,
     int? statusCode,
     dynamic body,
+    String? code,
+    bool isNetworkFailure = false,
   }) {
     return _HttpOutcome.failure(
       error: message,
       url: url,
       statusCode: statusCode,
-      exception: _exceptionFromFailure(
+      isNetworkFailure: isNetworkFailure,
+      exception: exceptionFromFailure(
         message,
         url: url,
         statusCode: statusCode,
         body: body,
+        code: code,
       ),
     );
-  }
-
-  RequestException _exceptionFromFailure(
-    String message, {
-    String? url,
-    int? statusCode,
-    dynamic body,
-  }) {
-    final map = _asStringKeyedMap(body);
-    if (map != null) {
-      final parsed = RequestException.fromBody(
-        map,
-        statusCode: statusCode,
-        url: url,
-        fallback: message,
-      );
-      return RequestException(
-        message,
-        code: parsed.code ?? map['code']?.toString(),
-        data: parsed.data,
-        statusCode: statusCode,
-        url: url,
-      );
-    }
-    final fromText = RequestException.fromClient(
-      message,
-      statusCode: statusCode,
-      url: url,
-    );
-    return RequestException(
-      message,
-      code: fromText.code,
-      data: fromText.data,
-      statusCode: statusCode,
-      url: url,
-    );
-  }
-
-  static Map<String, dynamic>? _asStringKeyedMap(dynamic data) {
-    if (data is Map<String, dynamic>) return data;
-    if (data is Map) return Map<String, dynamic>.from(data);
-    return null;
-  }
-
-  static bool _isTransientError(String? message) {
-    if (message == null) return false;
-    final text = message.toLowerCase();
-    return text.contains('timeout') ||
-        text.contains('timedout') ||
-        text.contains('connection') ||
-        text.contains('network') ||
-        text.contains('socket') ||
-        text.contains('unable to connect');
-  }
-
-  String _buildCacheKey(
-    String url,
-    Map<String, dynamic>? query,
-    Map<String, String> headers,
-  ) {
-    final buffer = StringBuffer(url);
-    if (query != null && query.isNotEmpty) {
-      final sorted = Map.fromEntries(
-          query.entries.toList()..sort((a, b) => a.key.compareTo(b.key)));
-      buffer.write(
-          '?${sorted.entries.map((e) => '${e.key}=${e.value}').join('&')}');
-    }
-    final auth = _headerValue(headers, 'authorization') ??
-        _headerValue(headers, _authHeaderName) ??
-        '';
-    final cookie = _headerValue(headers, 'cookie') ?? '';
-    buffer.write('|auth=$auth|cookie=$cookie');
-    return buffer.toString();
-  }
-
-  static String? _headerValue(Map<String, String> headers, String name) {
-    final target = name.toLowerCase();
-    for (final entry in headers.entries) {
-      if (entry.key.toLowerCase() == target) return entry.value;
-    }
-    return null;
-  }
-
-  dynamic _readCache(String key) {
-    final value = _cache.remove(key);
-    if (value != null) {
-      _cache[key] = value;
-    }
-    return _cloneCacheValue(value);
-  }
-
-  void _writeCache(String key, dynamic value) {
-    _cache.remove(key);
-    _cache[key] = _cloneCacheValue(value);
-    while (_cache.length > _cacheMaxEntries) {
-      _cache.remove(_cache.keys.first);
-    }
-  }
-
-  dynamic _cloneCacheValue(dynamic value) {
-    if (value is Map || value is List) {
-      try {
-        return jsonDecode(jsonEncode(value));
-      } catch (_) {
-        if (value is Map) return Map<dynamic, dynamic>.from(value);
-        if (value is List) return List<dynamic>.from(value);
-      }
-    }
-    if (value is List<int>) return List<int>.from(value);
-    return value;
   }
 }

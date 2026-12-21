@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Upload and download progress: `onSendProgress` / `onReceiveProgress` on `send`, `request`, and `batch`.
+- Cancellation by key: `cancelKey` and `cancelPrevious` per call, plus `OneRequest.cancel(key)`, `cancelAll()`, `hasActiveRequest(key)`, and `activeRequestKeys`.
+- Typed parsing: `parser` on `send`, `request`, and `batch`, applied after `innerData` / `unwrap`. Parser errors become `Left` or `RequestException` (`code: 'PARSE_ERROR'`).
+- Cache controls: `CacheStrategy` (`networkOnly`, `cacheFirst`, `networkFirst`, `staleWhileRevalidate`, `cacheOnly`), per-call `cacheStrategy`, `cacheTtl`, `onCacheRevalidated`, `configure(defaultCacheTtl:, maxCacheEntries:, defaultCacheStrategy:)`, `invalidateCache(...)`, and `invalidateCachePrefix(...)`. `useCache: true` is unchanged.
+- Optional Server-Sent Events: `OneRequest.sse()`, `openSse()`, `OneSse`. GET or POST with body, custom headers, query parameters, JSON decoding, `Last-Event-ID` on reconnect, and `configure(enableSse: false)` as a kill switch.
+- Optional offline request queue (off by default): `queueIfOffline` per call, `setOfflineQueue(...)` with optional `saver` / `loader` persistence hooks, FIFO auto-replay when connectivity returns, `flushOfflineQueue()`, `clearOfflineQueue()`, `loadOfflineQueue()`, `offlineQueueLength`, `offlineQueueItems`, and `offlineQueueStream`.
+
+### Changed
+
+- Split `lib/src/dio_request.dart` into modules under `lib/src/`: `config/`, `cache/`, `cancellation/`, `logging/`, `http/`, `sse/`, and `offline/`. Public APIs and defaults are unchanged.
+- Formatted library and test sources with `dart format`.
+- Example app demonstrates the new features; README documents them.
+
 ## 3.1.1 - 2026-12-21
 
 ### Fixed
