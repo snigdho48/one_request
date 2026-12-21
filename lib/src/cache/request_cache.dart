@@ -100,7 +100,15 @@ class RequestCache {
   ///
   /// When [allowStale] is false, expired entries are evicted and null is
   /// returned.
-  CacheLookupResult? get(String key, {bool allowStale = false}) {
+  ///
+  /// Pass [clone] = false to get the stored value without a deep copy. Only do
+  /// this when the caller immediately converts it into a new object (for
+  /// example a parser) and never mutates or returns the raw value.
+  CacheLookupResult? get(
+    String key, {
+    bool allowStale = false,
+    bool clone = true,
+  }) {
     final entry = _entries.remove(key);
     if (entry == null) return null;
 
@@ -111,7 +119,7 @@ class RequestCache {
 
     _entries[key] = entry;
     return CacheLookupResult(
-      value: cloneValue(entry.value),
+      value: clone ? cloneValue(entry.value) : entry.value,
       isStale: stale,
     );
   }

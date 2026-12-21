@@ -15,6 +15,7 @@ import 'config/one_request_config.dart';
 import 'connectivity/connectivity_notice_host.dart';
 import 'connectivity/connectivity_watch.dart';
 import 'http/error_formatter.dart';
+import 'http/inflight_deduplicator.dart';
 import 'logging/request_logger.dart';
 import 'model/error.dart';
 import 'model/request_exception.dart';
@@ -29,6 +30,8 @@ import 'sse/one_sse.dart';
 import 'sse/sse_types.dart';
 
 export 'config/one_request_config.dart' show ErrorHandler, ErrorLogger;
+
+part 'http/request_pipeline.dart';
 
 class _HttpOutcome<T> {
   _HttpOutcome.success(this.data)
@@ -60,7 +63,7 @@ class _HttpOutcome<T> {
 }
 
 // ignore: camel_case_types
-class OneRequest {
+class OneRequest with _OneRequestPipeline {
   /// Optional per-service client. Omit [baseUrl] / [headers] to use
   /// [configure]. One app can hold many instances (shop API, chat API, …).
   OneRequest({
@@ -78,6 +81,7 @@ class OneRequest {
 
   static final OneRequestConfig _config = OneRequestConfig();
   static final RequestCache _cache = RequestCache();
+  static final InFlightDeduplicator _inFlight = InFlightDeduplicator();
   static final RequestCancellationRegistry _cancellation =
       RequestCancellationRegistry();
   static final dio.Dio _dio = dio.Dio();
@@ -130,6 +134,7 @@ class OneRequest {
     String? baseUrl,
     Map<String, String>? headers,
     List<dio.Interceptor>? interceptors,
+    bool? silent,
     bool? enableLoader,
     bool? enableErrorOverlay,
     bool? enableSuccessOverlay,
@@ -147,6 +152,7 @@ class OneRequest {
     Duration? defaultCacheTtl,
     int? maxCacheEntries,
     CacheStrategy? defaultCacheStrategy,
+    bool? defaultDeduplicateInFlight,
     bool? enableWebSocket,
     bool? wsAutoReconnect,
     bool? wsEncodeJson,
@@ -187,6 +193,11 @@ class OneRequest {
           _attachedGlobalInterceptors.add(interceptor);
         }
       }
+    }
+    if (silent != null) {
+      _config.globalLoaderEnabled = !silent;
+      _config.globalErrorOverlayEnabled = !silent;
+      _config.globalSuccessOverlayEnabled = !silent;
     }
     if (enableLoader != null) {
       _config.globalLoaderEnabled = enableLoader;
@@ -239,6 +250,9 @@ class OneRequest {
     }
     if (defaultCacheStrategy != null) {
       _config.defaultCacheStrategy = defaultCacheStrategy;
+    }
+    if (defaultDeduplicateInFlight != null) {
+      _config.defaultDeduplicateInFlight = defaultDeduplicateInFlight;
     }
     if (enableWebSocket != null) {
       OneSocket.setEnabled(enableWebSocket);
@@ -364,6 +378,7 @@ class OneRequest {
     _config.reset();
     _cache.reset();
     _cancellation.clear();
+    _inFlight.clear();
     OneSocket.resetConfig();
     OneSse.resetConfig();
     ConnectivityWatch.resetConfig();
@@ -476,7 +491,7 @@ class OneRequest {
     required String url,
     String? baseUrl,
     RequestType method = RequestType.GET,
-    Map<String, dynamic>? body,
+    dynamic body,
     Map<String, dynamic>? queryParameters,
     Map<String, String>? headers,
     Duration? connectTimeout,
@@ -513,7 +528,7 @@ class OneRequest {
     required String url,
     String? baseUrl,
     RequestType method = RequestType.GET,
-    Map<String, dynamic>? body,
+    dynamic body,
     Map<String, dynamic>? queryParameters,
     Map<String, String>? headers,
     Duration? connectTimeout,
@@ -883,7 +898,7 @@ class OneRequest {
   /// Sends an HTTP request and returns an [Either] of error [String] (Left)
   /// or response data [T] (Right).
   Future<Either<String, T>> send<T extends Object?>({
-    Map<String, dynamic>? body,
+    dynamic body,
     Map<String, dynamic>? queryParameters,
     bool formData = false,
     ResponseType responsetype = ResponseType.json,
@@ -911,6 +926,7 @@ class OneRequest {
     dio.ProgressCallback? onReceiveProgress,
     T Function(dynamic data)? parser,
     bool queueIfOffline = false,
+    bool? deduplicateInFlight,
   }) =>
       _httpequest<T>(
         body: body,
@@ -941,11 +957,12 @@ class OneRequest {
         onReceiveProgress: onReceiveProgress,
         parser: parser,
         queueIfOffline: queueIfOffline,
+        deduplicateInFlight: deduplicateInFlight,
       ).then((outcome) => outcome.toEither());
 
   /// Same as [send], but unwraps [Either]: returns [T] or throws [RequestException].
   Future<T> request<T extends Object?>({
-    Map<String, dynamic>? body,
+    dynamic body,
     Map<String, dynamic>? queryParameters,
     bool formData = false,
     ResponseType responsetype = ResponseType.json,
@@ -974,6 +991,7 @@ class OneRequest {
     dio.ProgressCallback? onReceiveProgress,
     T Function(dynamic data)? parser,
     bool queueIfOffline = false,
+    bool? deduplicateInFlight,
   }) async {
     final outcome = await _httpequest<T>(
       body: body,
@@ -1004,6 +1022,7 @@ class OneRequest {
       onReceiveProgress: onReceiveProgress,
       parser: parser,
       queueIfOffline: queueIfOffline,
+      deduplicateInFlight: deduplicateInFlight,
     );
     if (outcome.isFailure) {
       throw outcome.exception ??
@@ -1015,6 +1034,343 @@ class OneRequest {
     }
     return outcome.data as T;
   }
+
+  // ---------------------------------------------------------------------------
+  // Shorthand verbs: get(), post(), put(), patch(), delete()
+  // ---------------------------------------------------------------------------
+
+  /// GET [url]. Same options as [request]; returns [T] or throws
+  /// [RequestException].
+  Future<T> get<T extends Object?>(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? header,
+    ResponseType responsetype = ResponseType.json,
+    int? maxRedirects,
+    int? timeout,
+    bool innderData = false,
+    bool innerData = false,
+    bool unwrap = false,
+    bool loader = true,
+    bool resultOverlay = true,
+    dio.CancelToken? cancelToken,
+    String? cancelKey,
+    bool cancelPrevious = false,
+    List<dio.Interceptor>? interceptors,
+    int? maxRetries,
+    Duration? retryDelay,
+    bool? useCache,
+    CacheStrategy? cacheStrategy,
+    Duration? cacheTtl,
+    void Function(T data)? onCacheRevalidated,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+    bool queueIfOffline = false,
+    bool? deduplicateInFlight,
+  }) =>
+      request<T>(
+        url: url,
+        method: RequestType.GET,
+        queryParameters: queryParameters,
+        header: header,
+        responsetype: responsetype,
+        maxRedirects: maxRedirects,
+        timeout: timeout,
+        innderData: innderData,
+        innerData: innerData,
+        unwrap: unwrap,
+        loader: loader,
+        resultOverlay: resultOverlay,
+        cancelToken: cancelToken,
+        cancelKey: cancelKey,
+        cancelPrevious: cancelPrevious,
+        interceptors: interceptors,
+        maxRetries: maxRetries,
+        retryDelay: retryDelay,
+        useCache: useCache,
+        cacheStrategy: cacheStrategy,
+        cacheTtl: cacheTtl,
+        onCacheRevalidated: onCacheRevalidated,
+        onReceiveProgress: onReceiveProgress,
+        parser: parser,
+        queueIfOffline: queueIfOffline,
+        deduplicateInFlight: deduplicateInFlight,
+      );
+
+  /// POST [url] with an optional [body] (Map, List, String, or FormData).
+  Future<T> post<T extends Object?>(
+    String url, {
+    dynamic body,
+    Map<String, dynamic>? queryParameters,
+    bool formData = false,
+    Map<String, String>? header,
+    ResponseType responsetype = ResponseType.json,
+    ContentType contentType = ContentType.json,
+    int? maxRedirects,
+    int? timeout,
+    bool innderData = false,
+    bool innerData = false,
+    bool unwrap = false,
+    bool loader = true,
+    bool resultOverlay = true,
+    dio.CancelToken? cancelToken,
+    String? cancelKey,
+    bool cancelPrevious = false,
+    List<dio.Interceptor>? interceptors,
+    int? maxRetries,
+    Duration? retryDelay,
+    dio.ProgressCallback? onSendProgress,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+    bool queueIfOffline = false,
+  }) =>
+      _verb<T>(
+        RequestType.POST,
+        url,
+        body: body,
+        queryParameters: queryParameters,
+        formData: formData,
+        header: header,
+        responsetype: responsetype,
+        contentType: contentType,
+        maxRedirects: maxRedirects,
+        timeout: timeout,
+        innderData: innderData,
+        innerData: innerData,
+        unwrap: unwrap,
+        loader: loader,
+        resultOverlay: resultOverlay,
+        cancelToken: cancelToken,
+        cancelKey: cancelKey,
+        cancelPrevious: cancelPrevious,
+        interceptors: interceptors,
+        maxRetries: maxRetries,
+        retryDelay: retryDelay,
+        onSendProgress: onSendProgress,
+        onReceiveProgress: onReceiveProgress,
+        parser: parser,
+        queueIfOffline: queueIfOffline,
+      );
+
+  /// PUT [url] with an optional [body]. Same options as [post].
+  Future<T> put<T extends Object?>(
+    String url, {
+    dynamic body,
+    Map<String, dynamic>? queryParameters,
+    bool formData = false,
+    Map<String, String>? header,
+    ResponseType responsetype = ResponseType.json,
+    ContentType contentType = ContentType.json,
+    int? maxRedirects,
+    int? timeout,
+    bool innderData = false,
+    bool innerData = false,
+    bool unwrap = false,
+    bool loader = true,
+    bool resultOverlay = true,
+    dio.CancelToken? cancelToken,
+    String? cancelKey,
+    bool cancelPrevious = false,
+    List<dio.Interceptor>? interceptors,
+    int? maxRetries,
+    Duration? retryDelay,
+    dio.ProgressCallback? onSendProgress,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+    bool queueIfOffline = false,
+  }) =>
+      _verb<T>(
+        RequestType.PUT,
+        url,
+        body: body,
+        queryParameters: queryParameters,
+        formData: formData,
+        header: header,
+        responsetype: responsetype,
+        contentType: contentType,
+        maxRedirects: maxRedirects,
+        timeout: timeout,
+        innderData: innderData,
+        innerData: innerData,
+        unwrap: unwrap,
+        loader: loader,
+        resultOverlay: resultOverlay,
+        cancelToken: cancelToken,
+        cancelKey: cancelKey,
+        cancelPrevious: cancelPrevious,
+        interceptors: interceptors,
+        maxRetries: maxRetries,
+        retryDelay: retryDelay,
+        onSendProgress: onSendProgress,
+        onReceiveProgress: onReceiveProgress,
+        parser: parser,
+        queueIfOffline: queueIfOffline,
+      );
+
+  /// PATCH [url] with an optional [body]. Same options as [post].
+  Future<T> patch<T extends Object?>(
+    String url, {
+    dynamic body,
+    Map<String, dynamic>? queryParameters,
+    bool formData = false,
+    Map<String, String>? header,
+    ResponseType responsetype = ResponseType.json,
+    ContentType contentType = ContentType.json,
+    int? maxRedirects,
+    int? timeout,
+    bool innderData = false,
+    bool innerData = false,
+    bool unwrap = false,
+    bool loader = true,
+    bool resultOverlay = true,
+    dio.CancelToken? cancelToken,
+    String? cancelKey,
+    bool cancelPrevious = false,
+    List<dio.Interceptor>? interceptors,
+    int? maxRetries,
+    Duration? retryDelay,
+    dio.ProgressCallback? onSendProgress,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+    bool queueIfOffline = false,
+  }) =>
+      _verb<T>(
+        RequestType.PATCH,
+        url,
+        body: body,
+        queryParameters: queryParameters,
+        formData: formData,
+        header: header,
+        responsetype: responsetype,
+        contentType: contentType,
+        maxRedirects: maxRedirects,
+        timeout: timeout,
+        innderData: innderData,
+        innerData: innerData,
+        unwrap: unwrap,
+        loader: loader,
+        resultOverlay: resultOverlay,
+        cancelToken: cancelToken,
+        cancelKey: cancelKey,
+        cancelPrevious: cancelPrevious,
+        interceptors: interceptors,
+        maxRetries: maxRetries,
+        retryDelay: retryDelay,
+        onSendProgress: onSendProgress,
+        onReceiveProgress: onReceiveProgress,
+        parser: parser,
+        queueIfOffline: queueIfOffline,
+      );
+
+  /// DELETE [url] with an optional [body]. Same options as [post].
+  Future<T> delete<T extends Object?>(
+    String url, {
+    dynamic body,
+    Map<String, dynamic>? queryParameters,
+    bool formData = false,
+    Map<String, String>? header,
+    ResponseType responsetype = ResponseType.json,
+    ContentType contentType = ContentType.json,
+    int? maxRedirects,
+    int? timeout,
+    bool innderData = false,
+    bool innerData = false,
+    bool unwrap = false,
+    bool loader = true,
+    bool resultOverlay = true,
+    dio.CancelToken? cancelToken,
+    String? cancelKey,
+    bool cancelPrevious = false,
+    List<dio.Interceptor>? interceptors,
+    int? maxRetries,
+    Duration? retryDelay,
+    dio.ProgressCallback? onSendProgress,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+    bool queueIfOffline = false,
+  }) =>
+      _verb<T>(
+        RequestType.DELETE,
+        url,
+        body: body,
+        queryParameters: queryParameters,
+        formData: formData,
+        header: header,
+        responsetype: responsetype,
+        contentType: contentType,
+        maxRedirects: maxRedirects,
+        timeout: timeout,
+        innderData: innderData,
+        innerData: innerData,
+        unwrap: unwrap,
+        loader: loader,
+        resultOverlay: resultOverlay,
+        cancelToken: cancelToken,
+        cancelKey: cancelKey,
+        cancelPrevious: cancelPrevious,
+        interceptors: interceptors,
+        maxRetries: maxRetries,
+        retryDelay: retryDelay,
+        onSendProgress: onSendProgress,
+        onReceiveProgress: onReceiveProgress,
+        parser: parser,
+        queueIfOffline: queueIfOffline,
+      );
+
+  Future<T> _verb<T extends Object?>(
+    RequestType method,
+    String url, {
+    dynamic body,
+    Map<String, dynamic>? queryParameters,
+    required bool formData,
+    Map<String, String>? header,
+    required ResponseType responsetype,
+    required ContentType contentType,
+    int? maxRedirects,
+    int? timeout,
+    required bool innderData,
+    required bool innerData,
+    required bool unwrap,
+    required bool loader,
+    required bool resultOverlay,
+    dio.CancelToken? cancelToken,
+    String? cancelKey,
+    required bool cancelPrevious,
+    List<dio.Interceptor>? interceptors,
+    int? maxRetries,
+    Duration? retryDelay,
+    dio.ProgressCallback? onSendProgress,
+    dio.ProgressCallback? onReceiveProgress,
+    T Function(dynamic data)? parser,
+    required bool queueIfOffline,
+  }) =>
+      request<T>(
+        url: url,
+        method: method,
+        body: body,
+        queryParameters: queryParameters,
+        formData: formData,
+        header: header,
+        responsetype: responsetype,
+        contentType: contentType,
+        maxRedirects: maxRedirects,
+        timeout: timeout,
+        innderData: innderData,
+        innerData: innerData,
+        unwrap: unwrap,
+        loader: loader,
+        resultOverlay: resultOverlay,
+        cancelToken: cancelToken,
+        cancelKey: cancelKey,
+        cancelPrevious: cancelPrevious,
+        interceptors: interceptors,
+        maxRetries: maxRetries,
+        retryDelay: retryDelay,
+        onSendProgress: onSendProgress,
+        onReceiveProgress: onReceiveProgress,
+        parser: parser,
+        queueIfOffline: queueIfOffline,
+      );
 
   /// Batch request support: send multiple requests in parallel.
   static Future<List<Either<String, T>>> batch<T extends Object?>(
@@ -1060,6 +1416,7 @@ class OneRequest {
                 params['onReceiveProgress'] as dio.ProgressCallback?,
             parser: params['parser'] as T Function(dynamic data)?,
             queueIfOffline: params['queueIfOffline'] == true,
+            deduplicateInFlight: params['deduplicateInFlight'] as bool?,
           );
           final errorText = result.leftOrNull();
           if (errorText == null ||
@@ -1081,919 +1438,5 @@ class OneRequest {
     }
 
     return Future.wait(requests.map(runWithRetry));
-  }
-
-  // ---------------------------------------------------------------------------
-  // Internal HTTP pipeline
-  // ---------------------------------------------------------------------------
-
-  String _finalizeError(String message, {int? statusCode}) =>
-      finalizeErrorMessage(
-        message,
-        sanitizeErrorMessages: _config.sanitizeErrorMessages,
-        maxErrorMessageLength: _config.maxErrorMessageLength,
-        showStatusCodeInError: _config.showStatusCodeInError,
-        statusCode: statusCode,
-      );
-
-  _HttpOutcome<T> _transformData<T>(
-    dynamic rawData, {
-    required bool unwrap,
-    required T Function(dynamic data)? parser,
-    required String url,
-    int? statusCode,
-  }) {
-    try {
-      dynamic processed = rawData;
-      if (unwrap) {
-        processed = unwrapPayload(processed);
-      }
-      if (parser != null) {
-        return _HttpOutcome.success(parser(processed));
-      }
-      return _HttpOutcome.success(processed as T);
-    } catch (e, stack) {
-      final msg = _finalizeError(
-        'Failed to parse response: $e',
-        statusCode: statusCode,
-      );
-      RequestLogger.logError(
-        enabled: _config.errorLoggerEnabled,
-        error: msg,
-        url: url,
-        statusCode: statusCode,
-      );
-      _config.customLogger?.call(e, stack);
-      return _failure<T>(
-        msg,
-        url: url,
-        statusCode: statusCode,
-        code: 'PARSE_ERROR',
-      );
-    }
-  }
-
-  Future<_HttpOutcome<T>> _httpequest<T extends Object?>({
-    Map<String, dynamic>? body,
-    Map<String, dynamic>? queryParameters,
-    bool formData = false,
-    ResponseType responsetype = ResponseType.json,
-    required String url,
-    required RequestType method,
-    Map<String, String>? header,
-    int? maxRedirects,
-    ContentType contentType = ContentType.json,
-    int? timeout,
-    dio.Options? options,
-    bool innderData = false,
-    bool unwrap = false,
-    bool loader = true,
-    bool resultOverlay = true,
-    dio.CancelToken? cancelToken,
-    String? cancelKey,
-    bool cancelPrevious = false,
-    List<dio.Interceptor>? interceptors,
-    int? maxRetries,
-    Duration? retryDelay,
-    bool? useCache,
-    CacheStrategy? cacheStrategy,
-    Duration? cacheTtl,
-    void Function(T data)? onCacheRevalidated,
-    dio.ProgressCallback? onSendProgress,
-    dio.ProgressCallback? onReceiveProgress,
-    T Function(dynamic data)? parser,
-    bool queueIfOffline = false,
-  }) async {
-    final int effectiveTimeout = timeout ?? _config.defaultTimeoutSeconds;
-    final int effectiveMaxRetries = maxRetries ?? _config.defaultMaxRetries;
-    final Duration effectiveRetryDelay =
-        retryDelay ?? _config.defaultRetryDelay;
-    final int effectiveMaxRedirects =
-        maxRedirects ?? _config.defaultMaxRedirects;
-    final bool effectiveUseCache = useCache ?? _config.defaultUseCache;
-    final Duration? effectiveCacheTtl = cacheTtl ?? _config.defaultCacheTtl;
-
-    final bool isGet = method == RequestType.GET;
-    final CacheStrategy effectiveCacheStrategy = isGet
-        ? (cacheStrategy ??
-            (effectiveUseCache
-                ? _config.defaultCacheStrategy
-                : CacheStrategy.networkOnly))
-        : CacheStrategy.networkOnly;
-
-    url = resolveRequestUrl(url, baseUrl: _effectiveBaseUrl);
-
-    // Merge: configure headers -> instance headers -> per-request (last wins)
-    Map<String, String> finalHeaders = {
-      ..._effectiveHeaders,
-      if (header != null) ...header,
-    };
-
-    if (finalHeaders.isEmpty) {
-      finalHeaders = {
-        if (!formData) 'Content-Type': 'application/json',
-        'Accept': 'application/json',
-      };
-    } else {
-      if (!formData) {
-        finalHeaders.putIfAbsent('Content-Type', () => 'application/json');
-      }
-      finalHeaders.putIfAbsent('Accept', () => 'application/json');
-    }
-
-    RequestLogger.logRequest(
-      enabled: _config.loggerEnabled,
-      authHeaderName: _config.authHeaderName,
-      method: method.value,
-      url: url,
-      headers: finalHeaders,
-      queryParameters: queryParameters,
-      body: body,
-      formData: formData,
-    );
-
-    // Cache key resolution for GET requests
-    String? cacheKey;
-    if (isGet && effectiveCacheStrategy != CacheStrategy.networkOnly) {
-      final cacheHeaders = Map<String, String>.from(finalHeaders);
-      if (_authInterceptor != null &&
-          headerValue(cacheHeaders, _config.authHeaderName) == null) {
-        final token = await _authInterceptor!.getAccessToken();
-        if (token != null && token.isNotEmpty) {
-          cacheHeaders[_config.authHeaderName] =
-              '${_authInterceptor!.headerPrefix}$token';
-        }
-      }
-      cacheKey = _cache.buildKey(
-        url,
-        queryParameters,
-        cacheHeaders,
-        authHeaderName: _config.authHeaderName,
-      );
-    }
-
-    // Pre-network cache strategies
-    if (isGet && cacheKey != null) {
-      if (effectiveCacheStrategy == CacheStrategy.cacheFirst) {
-        final hit = _cache.get(cacheKey, allowStale: false);
-        if (hit != null) {
-          return _transformData<T>(
-            hit.value,
-            unwrap: unwrap,
-            parser: parser,
-            url: url,
-          );
-        }
-      } else if (effectiveCacheStrategy == CacheStrategy.cacheOnly) {
-        final hit = _cache.get(cacheKey, allowStale: false);
-        if (hit != null) {
-          return _transformData<T>(
-            hit.value,
-            unwrap: unwrap,
-            parser: parser,
-            url: url,
-          );
-        }
-        final msg = _finalizeError('No cached response available for $url');
-        return _failure<T>(msg, url: url, code: 'CACHE_MISS');
-      } else if (effectiveCacheStrategy == CacheStrategy.staleWhileRevalidate) {
-        final hit = _cache.get(cacheKey, allowStale: true);
-        if (hit != null) {
-          final transformed = _transformData<T>(
-            hit.value,
-            unwrap: unwrap,
-            parser: parser,
-            url: url,
-          );
-          unawaited(
-            _executeNetwork<T>(
-              url: url,
-              method: method,
-              body: body,
-              queryParameters: queryParameters,
-              formData: formData,
-              responsetype: responsetype,
-              finalHeaders: finalHeaders,
-              effectiveMaxRedirects: effectiveMaxRedirects,
-              contentType: contentType,
-              effectiveTimeout: effectiveTimeout,
-              options: options,
-              innderData: innderData,
-              unwrap: unwrap,
-              loader: false,
-              resultOverlay: false,
-              cancelToken: cancelToken,
-              cancelKey: null,
-              cancelPrevious: false,
-              interceptors: interceptors,
-              effectiveMaxRetries: effectiveMaxRetries,
-              effectiveRetryDelay: effectiveRetryDelay,
-              cacheKey: cacheKey,
-              writeToCache: true,
-              effectiveCacheTtl: effectiveCacheTtl,
-              onSendProgress: onSendProgress,
-              onReceiveProgress: onReceiveProgress,
-              parser: parser,
-            ).then((fresh) {
-              if (!fresh.isFailure && onCacheRevalidated != null) {
-                onCacheRevalidated(fresh.data as T);
-              }
-            }),
-          );
-          return transformed;
-        }
-      }
-    }
-
-    // Offline queue short-circuit when connectivity is known offline
-    final bool canQueueOffline =
-        queueIfOffline && OfflineQueue.instance.isEnabled;
-    if (canQueueOffline &&
-        ConnectivityWatch.isEnabled &&
-        !ConnectivityWatch.instance.status.online) {
-      await _enqueueOffline(
-        url: url,
-        method: method,
-        body: body,
-        queryParameters: queryParameters,
-        header: header,
-        contentType: contentType,
-        responseType: responsetype,
-        innerData: innderData,
-      );
-      const msg = 'Device is offline. Request queued for replay.';
-      return _failure<T>(
-        msg,
-        url: url,
-        code: 'QUEUED_OFFLINE',
-        isNetworkFailure: true,
-      );
-    }
-
-    final bool shouldWriteCache = isGet &&
-        cacheKey != null &&
-        effectiveCacheStrategy != CacheStrategy.networkOnly &&
-        effectiveCacheStrategy != CacheStrategy.cacheOnly;
-
-    final outcome = await _executeNetwork<T>(
-      url: url,
-      method: method,
-      body: body,
-      queryParameters: queryParameters,
-      formData: formData,
-      responsetype: responsetype,
-      finalHeaders: finalHeaders,
-      effectiveMaxRedirects: effectiveMaxRedirects,
-      contentType: contentType,
-      effectiveTimeout: effectiveTimeout,
-      options: options,
-      innderData: innderData,
-      unwrap: unwrap,
-      loader: loader,
-      resultOverlay: resultOverlay,
-      cancelToken: cancelToken,
-      cancelKey: cancelKey,
-      cancelPrevious: cancelPrevious,
-      interceptors: interceptors,
-      effectiveMaxRetries: effectiveMaxRetries,
-      effectiveRetryDelay: effectiveRetryDelay,
-      cacheKey: cacheKey,
-      writeToCache: shouldWriteCache,
-      effectiveCacheTtl: effectiveCacheTtl,
-      onSendProgress: onSendProgress,
-      onReceiveProgress: onReceiveProgress,
-      parser: parser,
-    );
-
-    // networkFirst fallback on failure
-    if (outcome.isFailure &&
-        isGet &&
-        cacheKey != null &&
-        effectiveCacheStrategy == CacheStrategy.networkFirst) {
-      final fallbackHit = _cache.get(cacheKey, allowStale: true);
-      if (fallbackHit != null) {
-        return _transformData<T>(
-          fallbackHit.value,
-          unwrap: unwrap,
-          parser: parser,
-          url: url,
-        );
-      }
-    }
-
-    // Enqueue on network failure when queueIfOffline is opted in
-    if (outcome.isFailure && outcome.isNetworkFailure && canQueueOffline) {
-      await _enqueueOffline(
-        url: url,
-        method: method,
-        body: body,
-        queryParameters: queryParameters,
-        header: header,
-        contentType: contentType,
-        responseType: responsetype,
-        innerData: innderData,
-      );
-    }
-
-    return outcome;
-  }
-
-  Future<void> _enqueueOffline({
-    required String url,
-    required RequestType method,
-    Map<String, dynamic>? body,
-    Map<String, dynamic>? queryParameters,
-    Map<String, String>? header,
-    required ContentType contentType,
-    required ResponseType responseType,
-    required bool innerData,
-  }) async {
-    await OfflineQueue.instance.enqueue(
-      QueuedRequest(
-        id: OfflineQueue.instance.nextId(),
-        url: url,
-        method: method,
-        body: body,
-        queryParameters: queryParameters,
-        header: header,
-        contentType: contentType,
-        responseType: responseType,
-        innerData: innerData,
-      ),
-    );
-  }
-
-  Future<_HttpOutcome<T>> _executeNetwork<T extends Object?>({
-    required String url,
-    required RequestType method,
-    Map<String, dynamic>? body,
-    Map<String, dynamic>? queryParameters,
-    required bool formData,
-    required ResponseType responsetype,
-    required Map<String, String> finalHeaders,
-    required int effectiveMaxRedirects,
-    required ContentType contentType,
-    required int effectiveTimeout,
-    dio.Options? options,
-    required bool innderData,
-    required bool unwrap,
-    required bool loader,
-    required bool resultOverlay,
-    dio.CancelToken? cancelToken,
-    String? cancelKey,
-    required bool cancelPrevious,
-    List<dio.Interceptor>? interceptors,
-    required int effectiveMaxRetries,
-    required Duration effectiveRetryDelay,
-    required String? cacheKey,
-    required bool writeToCache,
-    required Duration? effectiveCacheTtl,
-    dio.ProgressCallback? onSendProgress,
-    dio.ProgressCallback? onReceiveProgress,
-    T Function(dynamic data)? parser,
-  }) async {
-    final startTime = DateTime.now();
-    final r = _dioForCall(interceptors);
-
-    // Keyed & user cancellation wiring
-    final requestCancelToken = dio.CancelToken();
-    if (cancelKey != null) {
-      _cancellation.register(
-        cancelKey,
-        requestCancelToken,
-        cancelPrevious: cancelPrevious,
-      );
-    }
-    if (cancelToken != null) {
-      if (cancelToken.isCancelled) {
-        requestCancelToken.cancel(cancelToken.cancelError?.message);
-      } else {
-        cancelToken.whenCancel.then((_) {
-          if (!requestCancelToken.isCancelled) {
-            requestCancelToken.cancel(cancelToken.cancelError?.message);
-          }
-        });
-      }
-    }
-
-    final shouldShowLoader = loader && _config.globalLoaderEnabled;
-    final shouldShowOverlay = resultOverlay &&
-        (_config.globalErrorOverlayEnabled ||
-            _config.globalSuccessOverlayEnabled);
-    if (shouldShowLoader || shouldShowOverlay) {
-      _ensureLoadingConfig();
-    }
-    if (shouldShowLoader) {
-      LoadingStuff.loading();
-    }
-
-    int attempt = 0;
-    int redirectsFollowed = 0;
-    final timeoutDuration = Duration(seconds: effectiveTimeout);
-
-    try {
-      while (true) {
-        final timeoutToken = dio.CancelToken();
-        if (requestCancelToken.isCancelled) {
-          timeoutToken.cancel(requestCancelToken.cancelError?.message);
-        } else {
-          requestCancelToken.whenCancel.then((_) {
-            if (!timeoutToken.isCancelled) {
-              timeoutToken.cancel(requestCancelToken.cancelError?.message);
-            }
-          });
-        }
-
-        try {
-          final dio.Response response = await r
-              .request(
-            url,
-            data: formData && body != null ? dio.FormData.fromMap(body) : body,
-            queryParameters: queryParameters,
-            onSendProgress: onSendProgress,
-            onReceiveProgress: onReceiveProgress,
-            options: options ??
-                dio.Options(
-                  contentType: formData ? null : contentType.value,
-                  responseType: responsetype.value,
-                  followRedirects: effectiveMaxRedirects > 0,
-                  method: method.value,
-                  headers: finalHeaders,
-                  maxRedirects:
-                      effectiveMaxRedirects > 0 ? effectiveMaxRedirects : 0,
-                  sendTimeout: timeoutDuration,
-                  receiveTimeout: timeoutDuration,
-                  connectTimeout: kIsWeb ? null : timeoutDuration,
-                  validateStatus: (status) => true,
-                ),
-            cancelToken: timeoutToken,
-          )
-              .timeout(
-            timeoutDuration,
-            onTimeout: () {
-              if (!timeoutToken.isCancelled) {
-                timeoutToken.cancel('Request timeout');
-              }
-              RequestLogger.logError(
-                enabled: _config.errorLoggerEnabled,
-                error: 'Request timeout after ${effectiveTimeout}s',
-                url: url,
-                statusCode: null,
-              );
-              throw ApiNotRespondingException('Request timeout', url);
-            },
-          );
-
-          final duration = DateTime.now().difference(startTime);
-
-          if (shouldShowLoader) {
-            EasyLoading.dismiss();
-          }
-
-          if ([200, 201, 202, 203, 204].contains(response.statusCode)) {
-            final dynamic responseJson = response.data;
-
-            RequestLogger.logResponse(
-              enabled: _config.responseLoggerEnabled,
-              statusCode: response.statusCode,
-              statusMessage: response.statusMessage,
-              data: responseJson,
-              url: url,
-              duration: duration,
-            );
-
-            if (innderData) {
-              try {
-                if (responseJson is Map &&
-                    responseJson['data'] != null &&
-                    responseJson['data'] != '') {
-                  final inner = responseJson['data'];
-                  final parsed = _transformData<T>(
-                    inner,
-                    unwrap: unwrap,
-                    parser: parser,
-                    url: url,
-                    statusCode: response.statusCode,
-                  );
-                  if (!parsed.isFailure && writeToCache && cacheKey != null) {
-                    _cache.put(cacheKey, inner, ttl: effectiveCacheTtl);
-                  }
-                  if (parsed.isFailure &&
-                      resultOverlay &&
-                      _config.globalErrorOverlayEnabled) {
-                    LoadingStuff.showError(parsed.error!);
-                  }
-                  return parsed;
-                } else {
-                  if (resultOverlay &&
-                      _config.globalSuccessOverlayEnabled &&
-                      responseJson is Map &&
-                      responseJson['message'] != null) {
-                    EasyLoading.showSuccess(responseJson['message'].toString());
-                  }
-                  return _failure<T>(
-                    responseJson.toString(),
-                    url: url,
-                    statusCode: response.statusCode,
-                    body: responseJson,
-                  );
-                }
-              } catch (e) {
-                final msg =
-                    CustomExceptionHandlers(error: e).getExceptionString();
-                RequestLogger.logError(
-                  enabled: _config.errorLoggerEnabled,
-                  error: msg,
-                  url: url,
-                  statusCode: response.statusCode,
-                );
-                if (resultOverlay && _config.globalErrorOverlayEnabled) {
-                  LoadingStuff.showError(msg);
-                }
-                return _failure<T>(
-                  msg,
-                  url: url,
-                  statusCode: response.statusCode,
-                );
-              }
-            }
-
-            final parsed = _transformData<T>(
-              responseJson,
-              unwrap: unwrap,
-              parser: parser,
-              url: url,
-              statusCode: response.statusCode,
-            );
-            if (parsed.isFailure) {
-              if (resultOverlay && _config.globalErrorOverlayEnabled) {
-                LoadingStuff.showError(parsed.error!);
-              }
-              return parsed;
-            }
-            if (resultOverlay && _config.globalSuccessOverlayEnabled) {
-              EasyLoading.showSuccess(
-                response.statusMessage?.toString() ?? 'Success',
-              );
-            }
-            if (writeToCache && cacheKey != null) {
-              _cache.put(cacheKey, responseJson, ttl: effectiveCacheTtl);
-            }
-            return parsed;
-          } else {
-            String errorMsg;
-
-            if (response.statusCode != null &&
-                response.statusCode! >= 300 &&
-                response.statusCode! < 400) {
-              RequestLogger.logResponse(
-                enabled: _config.responseLoggerEnabled,
-                statusCode: response.statusCode,
-                statusMessage: response.statusMessage,
-                data: response.data,
-                url: url,
-                duration: duration,
-              );
-
-              final String? location = response.headers.value('location') ??
-                  response.headers.value('Location');
-              if (location != null) {
-                RequestLogger.logInfo(
-                  enabled: _config.responseLoggerEnabled,
-                  message: 'Redirect detected: $url → $location',
-                  url: url,
-                );
-                if (effectiveMaxRedirects > 0 &&
-                    redirectsFollowed < effectiveMaxRedirects) {
-                  RequestLogger.logInfo(
-                    enabled: _config.responseLoggerEnabled,
-                    message: 'Following redirect to: $location',
-                    url: location,
-                  );
-                  url = Uri.parse(url).resolve(location).toString();
-                  redirectsFollowed++;
-                  continue;
-                } else {
-                  errorMsg =
-                      'Redirect not followed. Please check URL: $url (Status: ${response.statusCode})';
-                }
-              } else {
-                errorMsg =
-                    'Redirect ${response.statusCode} but no location header found';
-              }
-            } else if (_config.customErrorHandler != null &&
-                asStringKeyedMap(response.data) != null) {
-              final customMsg = _config.customErrorHandler!(
-                asStringKeyedMap(response.data)!,
-                response.statusCode,
-                url,
-              );
-              errorMsg = customMsg.trim().isNotEmpty
-                  ? customMsg.trim()
-                  : 'Request failed with status ${response.statusCode}';
-            } else {
-              final extractedMsg = _extractErrorMessage(response.data);
-              if (extractedMsg != null && extractedMsg.trim().isNotEmpty) {
-                errorMsg = extractedMsg.trim();
-              } else if (response.statusMessage != null &&
-                  response.statusMessage!.trim().isNotEmpty) {
-                errorMsg = response.statusMessage!.trim();
-              } else {
-                if (response.statusCode == 401) {
-                  errorMsg = 'Unauthorized. Please login again.';
-                } else if (response.statusCode == 403) {
-                  errorMsg = 'Access forbidden. You do not have permission.';
-                } else if (response.statusCode == 404) {
-                  errorMsg = 'Resource not found.';
-                } else if (response.statusCode == 500) {
-                  errorMsg = 'Server error. Please try again later.';
-                } else {
-                  errorMsg =
-                      'Request failed with status ${response.statusCode}';
-                }
-              }
-            }
-
-            errorMsg =
-                _finalizeError(errorMsg, statusCode: response.statusCode);
-
-            RequestLogger.logError(
-              enabled: _config.errorLoggerEnabled,
-              error: errorMsg,
-              url: url,
-              statusCode: response.statusCode,
-            );
-
-            if (resultOverlay && _config.globalErrorOverlayEnabled) {
-              LoadingStuff.showError(errorMsg);
-            }
-            return _failure<T>(
-              errorMsg,
-              url: url,
-              statusCode: response.statusCode,
-              body: response.data,
-            );
-          }
-        } on dio.DioException catch (e) {
-          if (shouldShowLoader) EasyLoading.dismiss();
-          String msg;
-          bool shouldRetry = false;
-          bool isNetFailure = false;
-
-          if (e.type == dio.DioExceptionType.connectionTimeout ||
-              e.type == dio.DioExceptionType.sendTimeout ||
-              e.type == dio.DioExceptionType.receiveTimeout) {
-            if (!timeoutToken.isCancelled) {
-              timeoutToken.cancel('Request timeout');
-            }
-            msg = CustomExceptionHandlers(
-              error: ApiNotRespondingException('Request timeout', url),
-            ).getExceptionString();
-            shouldRetry = attempt < effectiveMaxRetries;
-            msg = _finalizeError(msg);
-            RequestLogger.logError(
-              enabled: _config.errorLoggerEnabled,
-              error: msg,
-              url: url,
-              statusCode: null,
-            );
-          } else if (e.type == dio.DioExceptionType.connectionError) {
-            isNetFailure = true;
-            msg = CustomExceptionHandlers(
-              error: FetchDataException(e.message ?? 'Network error', url),
-            ).getExceptionString();
-            if (msg.isEmpty) {
-              msg =
-                  'Unable to connect to server. Please check your connection.';
-            }
-            shouldRetry = attempt < effectiveMaxRetries;
-            msg = _finalizeError(msg);
-            RequestLogger.logError(
-              enabled: _config.errorLoggerEnabled,
-              error: msg,
-              url: url,
-              statusCode: null,
-            );
-          } else if (e.type == dio.DioExceptionType.badResponse) {
-            if (_config.customErrorHandler != null &&
-                asStringKeyedMap(e.response?.data) != null) {
-              final customMsg = _config.customErrorHandler!(
-                asStringKeyedMap(e.response?.data)!,
-                e.response?.statusCode,
-                url,
-              );
-              msg = customMsg.trim().isNotEmpty
-                  ? customMsg.trim()
-                  : 'Request failed (Status: ${e.response?.statusCode ?? 'unknown'})';
-            } else {
-              final extractedMsg = _extractErrorMessage(e.response?.data);
-              if (extractedMsg != null && extractedMsg.trim().isNotEmpty) {
-                msg = extractedMsg.trim();
-              } else {
-                final defaultMsg = (e.message?.trim().isNotEmpty == true)
-                    ? e.message!.trim()
-                    : 'Bad request';
-                msg = CustomExceptionHandlers(
-                  error: BadRequestException(defaultMsg, url),
-                ).getExceptionString();
-              }
-            }
-            if (msg.trim().isEmpty) {
-              msg =
-                  'Request failed (Status: ${e.response?.statusCode ?? 'unknown'})';
-            }
-            msg = _finalizeError(msg, statusCode: e.response?.statusCode);
-            RequestLogger.logError(
-              enabled: _config.errorLoggerEnabled,
-              error: msg,
-              url: url,
-              statusCode: e.response?.statusCode,
-            );
-          } else if (e.type == dio.DioExceptionType.cancel) {
-            final userCancelled = requestCancelToken.isCancelled;
-            final timeoutCancel = !userCancelled &&
-                (timeoutToken.cancelError?.message == 'Request timeout' ||
-                    (e.message?.toLowerCase().contains('timeout') ?? false));
-            if (timeoutCancel) {
-              msg = 'Request timeout';
-              shouldRetry = attempt < effectiveMaxRetries;
-            } else {
-              msg = 'Request was cancelled.';
-            }
-            msg = _finalizeError(msg);
-            RequestLogger.logError(
-              enabled: _config.errorLoggerEnabled,
-              error: msg,
-              url: url,
-              statusCode: null,
-            );
-          } else {
-            msg = CustomExceptionHandlers(
-              error: FetchDataException(e.message ?? 'Network error', url),
-            ).getExceptionString();
-            if (msg.isEmpty) {
-              msg =
-                  'Unable to connect to server. Please check your connection.';
-            }
-            msg = _finalizeError(msg);
-            RequestLogger.logError(
-              enabled: _config.errorLoggerEnabled,
-              error: msg,
-              url: url,
-              statusCode: null,
-            );
-          }
-
-          _config.customLogger?.call(e, e.stackTrace);
-
-          if (shouldRetry && !requestCancelToken.isCancelled) {
-            attempt++;
-            RequestLogger.logWarning(
-              enabled: _config.errorLoggerEnabled,
-              message:
-                  'Retrying request (attempt $attempt/$effectiveMaxRetries)...',
-              url: url,
-            );
-            await Future.delayed(effectiveRetryDelay);
-            continue;
-          }
-          if (resultOverlay && _config.globalErrorOverlayEnabled) {
-            LoadingStuff.showError(msg);
-          }
-          return _failure<T>(
-            msg,
-            url: url,
-            statusCode: e.response?.statusCode,
-            body: e.response?.data,
-            isNetworkFailure: isNetFailure,
-          );
-        } on SocketException catch (e) {
-          if (shouldShowLoader) EasyLoading.dismiss();
-          var msg = CustomExceptionHandlers(error: e).getExceptionString();
-          if (msg.isEmpty) {
-            msg =
-                'Network error: Unable to connect to server. Please check your internet connection.';
-          }
-          msg = _finalizeError(msg);
-          RequestLogger.logError(
-            enabled: _config.errorLoggerEnabled,
-            error: msg,
-            url: url,
-            statusCode: null,
-          );
-          _config.customLogger?.call(e, null);
-          if (attempt < effectiveMaxRetries &&
-              !requestCancelToken.isCancelled) {
-            attempt++;
-            RequestLogger.logWarning(
-              enabled: _config.errorLoggerEnabled,
-              message:
-                  'Retrying request (attempt $attempt/$effectiveMaxRetries)...',
-              url: url,
-            );
-            await Future.delayed(effectiveRetryDelay);
-            continue;
-          }
-          if (resultOverlay && _config.globalErrorOverlayEnabled) {
-            LoadingStuff.showError(msg);
-          }
-          return _failure<T>(msg, url: url, isNetworkFailure: true);
-        } on AppException catch (e) {
-          if (shouldShowLoader) EasyLoading.dismiss();
-          var msg = CustomExceptionHandlers(error: e).getExceptionString();
-          if (msg.isEmpty) {
-            msg = 'An error occurred while processing your request.';
-          }
-          msg = _finalizeError(msg);
-          RequestLogger.logError(
-            enabled: _config.errorLoggerEnabled,
-            error: msg,
-            url: url,
-            statusCode: null,
-          );
-          _config.customLogger?.call(e, null);
-          final timedOut = e is ApiNotRespondingException;
-          if (timedOut &&
-              attempt < effectiveMaxRetries &&
-              !requestCancelToken.isCancelled) {
-            attempt++;
-            RequestLogger.logWarning(
-              enabled: _config.errorLoggerEnabled,
-              message:
-                  'Retrying request (attempt $attempt/$effectiveMaxRetries)...',
-              url: url,
-            );
-            await Future.delayed(effectiveRetryDelay);
-            continue;
-          }
-          if (resultOverlay && _config.globalErrorOverlayEnabled) {
-            LoadingStuff.showError(msg);
-          }
-          return _failure<T>(msg, url: url);
-        } catch (e, stack) {
-          if (shouldShowLoader) EasyLoading.dismiss();
-          var msg = CustomExceptionHandlers(error: e).getExceptionString();
-          if (msg.isEmpty) {
-            msg = 'An unexpected error occurred: ${e.toString()}';
-          }
-          msg = _finalizeError(msg);
-          RequestLogger.logError(
-            enabled: _config.errorLoggerEnabled,
-            error: msg,
-            url: url,
-            statusCode: null,
-          );
-          _config.customLogger?.call(e, stack);
-          if (resultOverlay && _config.globalErrorOverlayEnabled) {
-            LoadingStuff.showError(msg);
-          }
-          return _failure<T>(msg, url: url);
-        }
-      }
-    } finally {
-      if (cancelKey != null) {
-        _cancellation.unregister(cancelKey, requestCancelToken);
-      }
-    }
-  }
-
-  String? _extractErrorMessage(dynamic data) => RestErrorParser.fromData(data);
-
-  dio.Dio _dioForCall(List<dio.Interceptor>? extra) {
-    if (extra == null || extra.isEmpty) return _dio;
-    final clone = dio.Dio(
-      dio.BaseOptions(
-        connectTimeout: _dio.options.connectTimeout,
-        sendTimeout: _dio.options.sendTimeout,
-        receiveTimeout: _dio.options.receiveTimeout,
-      ),
-    );
-    clone.httpClientAdapter = _dio.httpClientAdapter;
-    clone.interceptors.addAll(_dio.interceptors);
-    clone.interceptors.addAll(extra);
-    return clone;
-  }
-
-  _HttpOutcome<T> _failure<T>(
-    String message, {
-    String? url,
-    int? statusCode,
-    dynamic body,
-    String? code,
-    bool isNetworkFailure = false,
-  }) {
-    return _HttpOutcome.failure(
-      error: message,
-      url: url,
-      statusCode: statusCode,
-      isNetworkFailure: isNetworkFailure,
-      exception: exceptionFromFailure(
-        message,
-        url: url,
-        statusCode: statusCode,
-        body: body,
-        code: code,
-      ),
-    );
   }
 }

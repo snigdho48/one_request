@@ -33,6 +33,7 @@ class OneRequestConfig {
   bool defaultUseCache = false;
   Duration? defaultCacheTtl;
   CacheStrategy defaultCacheStrategy = CacheStrategy.cacheFirst;
+  bool defaultDeduplicateInFlight = false;
 
   // Auth / loading / error callbacks
   String authHeaderName = 'Authorization';
@@ -64,6 +65,7 @@ class OneRequestConfig {
     defaultUseCache = false;
     defaultCacheTtl = null;
     defaultCacheStrategy = CacheStrategy.cacheFirst;
+    defaultDeduplicateInFlight = false;
     authHeaderName = 'Authorization';
   }
 }

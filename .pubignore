@@ -3,3 +3,9 @@ build/
 *.iml
 .idea/
 .vscode/
+.cursor/
+.github/
+cursor-plugin/
+tool/
+.DS_Store
+.flutter-plugins-dependencies

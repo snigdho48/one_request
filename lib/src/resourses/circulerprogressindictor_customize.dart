@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:vector_math/vector_math_64.dart' show Vector3;
 
 import 'dart:math' as math show sin, pi;
 
@@ -282,7 +281,7 @@ class ScaleYWidget extends AnimatedWidget {
   Widget build(BuildContext context) {
     return Transform(
         transform: Matrix4.identity()
-          ..scaleByVector3(Vector3(1.0, scale.value, 1.0)),
+          ..scaleByDouble(1.0, scale.value, 1.0, 1.0),
         alignment: alignment,
         child: child);
   }

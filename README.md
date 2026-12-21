@@ -27,6 +27,8 @@ Add only `one_request`. Import `package:one_request/one_request.dart` and use th
 | Logging | Off by default |
 | Cache, retries, batch | Off / zero by default |
 | Progress callbacks, `cancelKey`, `parser` | Per call; unused = no overhead |
+| Shorthand `get` / `post` / `put` / `patch` / `delete` | Use `send` / `request` instead |
+| In-flight GET dedup | Off by default |
 | Cache TTL / `CacheStrategy` | Off unless `useCache` / `cacheStrategy` |
 | SSE `sse()` | Don't call it; or `enableSse: false` |
 | Offline queue `queueIfOffline` | Off until `setOfflineQueue()` / `enableOfflineQueue: true` |
@@ -126,6 +128,8 @@ Omit a field to leave the current value unchanged. `resetConfig()` restores pack
 | `offlineMessage` | `No internet connection` | Copy |
 | `onlineMessage` | `Back online` | Copy |
 | `connectivityNoticeDuration` | `4s` | Online snack duration |
+| `silent` | — | `true` turns loader + error + success overlays off; explicit overlay flags in the same call win |
+| `defaultDeduplicateInFlight` | `false` | Share identical concurrent GETs |
 | `defaultCacheTtl` | `null` (no expiry) | Default TTL for cached GET responses |
 | `maxCacheEntries` | `100` | LRU cap on the in-memory GET cache |
 | `defaultCacheStrategy` | `cacheFirst` | Strategy used when `useCache: true` and no `cacheStrategy` is passed |
@@ -576,6 +580,40 @@ await OneRequest.clearOfflineQueue();
 ```
 
 Configure equivalents: `enableOfflineQueue`, `offlineQueueMaxSize`, `offlineQueueAutoReplay`. `QueuedRequest` stores `url`, `method`, `body`, `queryParameters`, `header`, and envelope flags (not progress callbacks, parsers, or cancel tokens). A replay that gets a server error is reported as failed and removed; a replay that hits a network error stays queued.
+
+---
+
+## Shorthand verbs and silent mode
+
+```dart
+final api = OneRequest(baseUrl: 'https://api.example.com');
+
+final me = await api.get<User>('/users/me', parser: User.fromJson);
+await api.post<Map<String, dynamic>>('/posts', body: {'title': 'Hi'});
+await api.put<Map<String, dynamic>>('/posts/1', body: {'title': 'Updated'});
+await api.patch<Map<String, dynamic>>('/posts/1', body: {'title': 'Patched'});
+await api.delete<dynamic>('/posts/1');
+```
+
+Shorthands call `request<T>()`: they return `T` or throw `RequestException`, and take the same options (`parser`, `unwrap`, `loader`, `timeout`, `cancelKey`, cache options, progress callbacks, `queueIfOffline`, …). `body` accepts a `Map`, `List`, `String`, or `FormData`; `send` / `request` accept those too.
+
+```dart
+OneRequest.configure(silent: true); // no loader, error, or success overlays
+OneRequest.configure(silent: true, enableErrorOverlay: true); // keep error overlay
+```
+
+---
+
+## In-flight GET deduplication (opt-in)
+
+When enabled, identical GETs that are already running share one network call. The key includes the resolved URL, sorted query, auth / cookie headers, response type, and `innerData` / `unwrap`, so different users never share a response. Each caller still gets its own copy (or its own `parser` result). Requests with `cancelToken`, `cancelKey`, custom `interceptors`, or progress callbacks are never shared.
+
+```dart
+OneRequest.configure(defaultDeduplicateInFlight: true); // off by default
+
+// or per call:
+await api.get<List<dynamic>>('/feed', deduplicateInFlight: true);
+```
 
 ---
 

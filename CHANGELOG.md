@@ -4,6 +4,20 @@
 
 ### Added
 
+- Shorthand verbs on `OneRequest`: `get`, `post`, `put`, `patch`, `delete`. They call `request<T>()` and accept the same options.
+- `configure(silent: true)` turns off the loader, error, and success overlays. Explicit overlay flags in the same call still win.
+- Optional in-flight GET deduplication (off by default): `configure(defaultDeduplicateInFlight: true)` or per-call `deduplicateInFlight: true`. Identical concurrent GETs share one network call; the key includes auth / cookie headers.
+
+### Changed
+
+- `send` / `request` `body` is now `dynamic`, so `List`, `String`, and `FormData` bodies work as well as `Map`.
+- Cache hits skip the deep copy when a `parser` builds the result.
+- Removed the direct `vector_math` dependency; the wave indicator uses Flutter's `Matrix4`.
+- `.pubignore` excludes `cursor-plugin/`, `tool/`, `.cursor/`, and `.github/` from the pub.dev archive.
+- Moved the internal request pipeline out of `lib/src/dio_request.dart` into `lib/src/http/request_pipeline.dart`. Public APIs are unchanged.
+
+### Added
+
 - Upload and download progress: `onSendProgress` / `onReceiveProgress` on `send`, `request`, and `batch`.
 - Cancellation by key: `cancelKey` and `cancelPrevious` per call, plus `OneRequest.cancel(key)`, `cancelAll()`, `hasActiveRequest(key)`, and `activeRequestKeys`.
 - Typed parsing: `parser` on `send`, `request`, and `batch`, applied after `innerData` / `unwrap`. Parser errors become `Left` or `RequestException` (`code: 'PARSE_ERROR'`).

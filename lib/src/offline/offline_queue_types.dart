@@ -23,7 +23,7 @@ class QueuedRequest {
       method: _parseMethod(json['method']?.toString()),
       body: json['body'] is Map
           ? Map<String, dynamic>.from(json['body'] as Map)
-          : null,
+          : json['body'],
       queryParameters: json['queryParameters'] is Map
           ? Map<String, dynamic>.from(json['queryParameters'] as Map)
           : null,
@@ -47,7 +47,7 @@ class QueuedRequest {
   final String id;
   final String url;
   final RequestType method;
-  final Map<String, dynamic>? body;
+  final dynamic body;
   final Map<String, dynamic>? queryParameters;
   final Map<String, String>? header;
   final ContentType contentType;
