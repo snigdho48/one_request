@@ -23,7 +23,7 @@ flutter test
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "flutter test -d chrome (web: unit + platform + socket + connectivity)"
-flutter test -d chrome test/one_request_platform_test.dart test/one_request_unit_test.dart test/one_socket_test.dart test/one_connectivity_test.dart
+flutter test -d chrome test/one_request_platform_test.dart test/one_request_unit_test.dart test/one_request_core_fixes_test.dart test/one_socket_test.dart test/one_connectivity_test.dart
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "All platform compatibility gates passed."

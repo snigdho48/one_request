@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Fixed — 2026-12-21
+
+**Time:** 2026-12-21 11:30 (UTC)
+**Author:** Cursor agent
+**Issue:** n/a
+
+**Summary:** Core HTTP bugfixes for 3.1.1 — 401 refresh, timeouts, redirects, request() metadata, batch/retries, interceptor isolation, cache safety, formData headers, log masking.
+
+**Files:**
+- `lib/src/dio_request.dart`, `lib/src/auth/auth_interceptor.dart`, `lib/src/model/error.dart`, `lib/src/resourses/utils.dart`
+- `test/one_request_core_fixes_test.dart`, `test/one_request_unit_test.dart`, `test/one_request_test.dart`
+- `CHANGELOG.md`, `README.md`, `pubspec.yaml`
+
+**Impact:** none (backward compatible)
+
+## [Unreleased]
+
 ### Changed — 2026-09-22
 
 **Time:** 2026-09-22 13:30 (UTC+6)

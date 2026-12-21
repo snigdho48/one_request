@@ -6,7 +6,7 @@ Works on **Android, iOS, web, Windows, macOS, and Linux**.
 
 ```yaml
 dependencies:
-  one_request: ^3.1.0
+  one_request: ^3.1.1
 ```
 
 ```dart

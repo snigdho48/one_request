@@ -85,6 +85,14 @@ class CustomExceptionHandlers {
       return error.message.toString();
     } else if (error is FetchDataException) {
       return error.message.toString();
+    } else if (error is ApiNotRespondingException) {
+      final message = error.message?.toString().trim();
+      if (message != null && message.isNotEmpty) {
+        return message.toLowerCase().contains('timeout')
+            ? 'Request timeout'
+            : message;
+      }
+      return 'Request timeout';
     } else {
       return 'Unknown error occured.';
     }
