@@ -1,3 +1,9 @@
+analyzer:
+  exclude:
+    - build/**
+  errors:
+    # Flutter 3.47+ reports package:flutter/material.dart as a deprecated info.
+    deprecated_member_use: ignore
 include: package:flutter_lints/flutter.yaml
 
 # Additional information about this file can be found at

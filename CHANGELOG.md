@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.1.1 - 2026-12-21
+
+### Fixed
+
+- JWT `setAuth` refresh now runs on 401 even when every status is accepted as a response. Concurrent 401s share one refresh, the original request is retried once, and a relative `refreshPath` is resolved against the failed request origin.
+- Timeouts return a clear timeout message and cancel the in-flight request.
+- Default `maxRedirects: 1` follows one redirect. `maxRedirects: 0` leaves redirects unfollowed.
+- `request()` keeps `statusCode`, `url`, `code`, and `data` on `RequestException`.
+- `batch()` uses `configure()` defaults, accepts `innerData`, and retries transient failures (with optional exponential backoff).
+- Retries cover timeouts and connection errors, and honor `retryDelay`.
+- Per-call interceptors no longer leak onto concurrent requests that share the HTTP client.
+- GET cache keys include auth headers, entries are copied, and the map is bounded.
+- `formData: true` no longer forces `Content-Type: application/json`.
+- Auth header masking in logs is case-insensitive and includes a custom `setAuth` header name.
+- `loadingconfig(contentPadding:)` accepts `EdgeInsetsDirectional`. Custom loading/error builders can run from `wrap()` without passing a context.
+
 ## 3.1.0 - 2026-09-21
 
 ### Added

@@ -1,6 +1,6 @@
 name: one_request
 description: Flutter HTTP, optional WebSocket, and optional connectivity notices. One import; every feature can be skipped or turned off.
-version: 3.1.0
+version: 3.1.1
 homepage: https://github.com/snigdho48/one_request
 repository: https://github.com/snigdho48/one_request/
 issue_tracker: https://github.com/snigdho48/one_request/issues/

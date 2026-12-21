@@ -6,6 +6,10 @@ typedef TokenWriter = Future<void> Function(String access, String refresh);
 /// Bearer auth + single-flight refresh on 401.
 ///
 /// Attach via [OneRequest.setAuth]. Add only `one_request` to the app pubspec.
+///
+/// Works when callers accept every status (`validateStatus: (_) => true`) and
+/// when 401 surfaces as [DioException]. Refresh uses the failed request origin
+/// so a relative [refreshPath] is not sent against an unset Dio `baseUrl`.
 class AuthInterceptor extends Interceptor {
   AuthInterceptor({
     required this.getAccessToken,
@@ -56,34 +60,61 @@ class AuthInterceptor extends Interceptor {
   }
 
   @override
+  void onResponse(
+    Response response,
+    ResponseInterceptorHandler handler,
+  ) async {
+    if (response.statusCode != 401) {
+      handler.next(response);
+      return;
+    }
+
+    final retry = await _retryAfterRefresh(response.requestOptions);
+    if (retry != null) {
+      handler.resolve(retry);
+      return;
+    }
+    handler.next(response);
+  }
+
+  @override
   void onError(DioException err, ErrorInterceptorHandler handler) async {
     final response = err.response;
-    final options = err.requestOptions;
-    final alreadyRetried = options.extra[_retryExtra] == true;
-    final path = options.path;
-
-    if (response?.statusCode != 401 || alreadyRetried || _shouldSkip(path)) {
+    if (response?.statusCode != 401) {
       handler.next(err);
       return;
     }
 
+    final retry = await _retryAfterRefresh(err.requestOptions);
+    if (retry != null) {
+      handler.resolve(retry);
+      return;
+    }
+    handler.next(err);
+  }
+
+  Future<Response<dynamic>?> _retryAfterRefresh(RequestOptions options) async {
+    final alreadyRetried = options.extra[_retryExtra] == true;
+    final path = options.uri.path.isNotEmpty ? options.uri.path : options.path;
+    if (alreadyRetried || _shouldSkip(path) || _shouldSkip(options.path)) {
+      return null;
+    }
+
     try {
-      final access = await _refreshAccessTokenOnce();
+      final access = await _refreshAccessTokenOnce(options);
       if (access == null || access.isEmpty) {
-        handler.next(err);
-        return;
+        return null;
       }
 
       options.headers[headerName] = '$headerPrefix$access';
       options.extra[_retryExtra] = true;
-      final retry = await _client.fetch(options);
-      handler.resolve(retry);
+      return await _client.fetch<dynamic>(options);
     } catch (_) {
-      handler.next(err);
+      return null;
     }
   }
 
-  Future<String?> _refreshAccessTokenOnce() {
+  Future<String?> _refreshAccessTokenOnce(RequestOptions failed) {
     return _refreshInFlight ??= () async {
       try {
         final refresh = await getRefreshToken?.call();
@@ -92,10 +123,25 @@ class AuthInterceptor extends Interceptor {
           return null;
         }
 
-        final res = await _client.post(
-          refreshPath,
+        final refreshClient = Dio(
+          BaseOptions(
+            connectTimeout: _client.options.connectTimeout,
+            sendTimeout: _client.options.sendTimeout,
+            receiveTimeout: _client.options.receiveTimeout,
+            validateStatus: (status) => true,
+          ),
+        )..httpClientAdapter = _client.httpClientAdapter;
+
+        final res = await refreshClient.post<dynamic>(
+          _resolveRefreshUrl(failed),
           data: {'refresh': refresh},
         );
+        if (res.statusCode == null ||
+            res.statusCode! < 200 ||
+            res.statusCode! >= 300) {
+          await onRefreshFailed?.call();
+          return null;
+        }
         final data = res.data is Map
             ? Map<String, dynamic>.from(res.data as Map)
             : <String, dynamic>{};
@@ -120,5 +166,18 @@ class AuthInterceptor extends Interceptor {
         _refreshInFlight = null;
       }
     }();
+  }
+
+  String _resolveRefreshUrl(RequestOptions failed) {
+    final path = refreshPath.trim();
+    if (path.startsWith('http://') || path.startsWith('https://')) {
+      return path;
+    }
+    final uri = failed.uri;
+    if (uri.hasScheme && uri.host.isNotEmpty) {
+      final normalized = path.startsWith('/') ? path : '/$path';
+      return uri.resolve(normalized).toString();
+    }
+    return path;
   }
 }

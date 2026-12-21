@@ -14,6 +14,13 @@ class LoadingStuff {
   static LoadingWidgetBuilder? customLoadingBuilder;
   static ErrorWidgetBuilder? customErrorBuilder;
   static ErrorLocalization? errorLocalization;
+  static BuildContext? _hostContext;
+
+  /// Remember a [BuildContext] from [OneRequest.wrap] so custom builders can
+  /// run when request helpers call [loading] / [showError] without a context.
+  static void bindHostContext(BuildContext context) {
+    _hostContext = context;
+  }
 
   /// Set custom widget builders and error localization.
   static void setCustomBuilders({
@@ -30,6 +37,7 @@ class LoadingStuff {
     customLoadingBuilder = null;
     customErrorBuilder = null;
     errorLocalization = null;
+    _hostContext = null;
   }
 
   /// Displays a loading indicator with an optional status message, color, and custom widget.
@@ -45,10 +53,11 @@ class LoadingStuff {
     Widget? indicator,
     BuildContext? context,
   }) {
-    if (customLoadingBuilder != null && context != null) {
+    final hostContext = context ?? _hostContext;
+    if (customLoadingBuilder != null && hostContext != null) {
       return EasyLoading.show(
         status: null, // Hide status text - it's included in the custom widget
-        indicator: customLoadingBuilder!(context, status),
+        indicator: customLoadingBuilder!(hostContext, status),
       );
     } else if (indicator != null) {
       return EasyLoading.show(
@@ -71,10 +80,11 @@ class LoadingStuff {
   static void showError(String message, {BuildContext? context}) {
     final localizedMsg =
         errorLocalization != null ? errorLocalization!(message) : message;
-    if (customErrorBuilder != null && context != null) {
+    final hostContext = context ?? _hostContext;
+    if (customErrorBuilder != null && hostContext != null) {
       final prevErrorWidget = EasyLoading.instance.errorWidget;
       EasyLoading.instance.errorWidget =
-          customErrorBuilder!(context, localizedMsg);
+          customErrorBuilder!(hostContext, localizedMsg);
       EasyLoading.showError(localizedMsg);
       // Optionally reset after a short delay
       Future.delayed(const Duration(seconds: 2), () {
@@ -133,8 +143,7 @@ class LoadingStuff {
       ..maskColor = maskColor ?? Colors.blue.shade500
       ..fontSize = fontSize ?? 15.0
       ..progressWidth = progressWidth ?? 2.0
-      ..contentPadding = (contentPadding as EdgeInsets?) ??
-          const EdgeInsets.symmetric(horizontal: 30.0, vertical: 19.0)
+      ..contentPadding = _resolveContentPadding(contentPadding)
       ..userInteractions = false
       ..dismissOnTap = false
       ..indicatorWidget = indicator ??
@@ -164,4 +173,11 @@ class LoadingStuff {
 
   /// Initializes the EasyLoading plugin.
   static TransitionBuilder get initLoading => EasyLoading.init();
+
+  static EdgeInsets _resolveContentPadding(EdgeInsetsGeometry? padding) {
+    const fallback = EdgeInsets.symmetric(horizontal: 30.0, vertical: 19.0);
+    if (padding == null) return fallback;
+    if (padding is EdgeInsets) return padding;
+    return padding.resolve(TextDirection.ltr);
+  }
 }

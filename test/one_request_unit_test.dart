@@ -1,16 +1,24 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:one_request/one_request.dart';
 
 void main() {
   group('OneRequest', () {
-    late List<String> logs;
+    late HttpClientAdapter previousAdapter;
 
     setUp(() {
-      logs = [];
+      previousAdapter = OneRequest.client.httpClientAdapter;
       OneRequest.resetConfig();
       OneRequest.resetErrorHandler();
       LoadingStuff.resetCustomBuilders();
+    });
+
+    tearDown(() {
+      OneRequest.client.httpClientAdapter = previousAdapter;
+      OneRequest.resetConfig();
+      OneRequest.clearAuth();
     });
 
     test('returns type-safe success', () async {
@@ -22,24 +30,37 @@ void main() {
 
     test('calls custom error handler and logger', () async {
       String? handledMsg;
-      String? loggedMsg;
+      Object? loggedError;
+      OneRequest.configure(
+        enableLoader: false,
+        enableErrorOverlay: false,
+        enableSuccessOverlay: false,
+      );
       OneRequest.setErrorHandler(
         handler: (body, status, url) {
           handledMsg = 'custom: \'${body['custom_message']}\'';
           return handledMsg!;
         },
         logger: (error, stack) {
-          loggedMsg = error.toString();
+          loggedError = error;
         },
       );
-      // We can't access private fields, so just check the handler and logger are set and callable
-      expect(handledMsg, isNull);
-      expect(loggedMsg, isNull);
-      // Just call setErrorHandler again to ensure no exceptions
-      OneRequest.setErrorHandler(
-        handler: (body, status, url) => 'custom: ${body['custom_message']}',
-        logger: (error, stack) => logs.add(error.toString()),
+      OneRequest.client.httpClientAdapter = _MapAdapter(
+        400,
+        {'custom_message': 'nope'},
       );
+
+      final result = await OneRequest().send<Map<String, dynamic>>(
+        url: 'https://example.test/custom-error',
+        method: RequestType.GET,
+        loader: false,
+        resultOverlay: false,
+      );
+
+      expect(result.isLeft, isTrue);
+      expect(result.leftOrNull(), contains('custom:'));
+      expect(handledMsg, contains('nope'));
+      expect(loggedError, isNull); // HTTP error bodies are not DioExceptions
     });
 
     test('error handler stays optional and additive', () {
@@ -71,8 +92,13 @@ void main() {
     });
 
     test('retries on transient error', () async {
-      int attempts = 0;
-      Future<Either<String, Map<String, dynamic>>> fakeRequest() async {
+      var attempts = 0;
+      OneRequest.configure(
+        enableLoader: false,
+        enableErrorOverlay: false,
+        enableSuccessOverlay: false,
+      );
+      OneRequest.client.httpClientAdapter = _RetryAdapter(() {
         attempts++;
         if (attempts < 3) {
           throw DioException(
@@ -81,36 +107,46 @@ void main() {
             message: 'timeout',
           );
         }
-        return Right({'ok': true});
-      }
+      });
 
-      int maxRetries = 2;
-      int attempt = 0;
-      late Either<String, Map<String, dynamic>> result;
-      while (true) {
-        try {
-          result = await fakeRequest();
-          break;
-        } on DioException catch (e) {
-          if (e.type == DioExceptionType.connectionTimeout &&
-              attempt < maxRetries) {
-            attempt++;
-            await Future.delayed(const Duration(milliseconds: 10));
-            continue;
-          }
-          result = Left('error');
-          break;
-        }
-      }
-      expect(attempt, 2);
+      final result = await OneRequest().send<Map<String, dynamic>>(
+        url: 'https://example.test/retry',
+        method: RequestType.GET,
+        maxRetries: 2,
+        retryDelay: const Duration(milliseconds: 10),
+        loader: false,
+        resultOverlay: false,
+      );
+
+      expect(attempts, 3);
       expect(result.isRight, true);
       expect(result.getOrNull()!['ok'], true);
     });
 
-    test('global config merges headers', () {
-      OneRequest.configure(headers: {'a': 'b'});
-      // We can't access private fields, so just check that configure does not throw
-      expect(() => OneRequest.configure(headers: {'x': 'y'}), returnsNormally);
+    test('global config merges headers', () async {
+      RequestOptions? captured;
+      OneRequest.configure(
+        headers: {'X-Global': 'g', 'X-Override': 'global'},
+        enableLoader: false,
+        enableErrorOverlay: false,
+        enableSuccessOverlay: false,
+      );
+      OneRequest.client.httpClientAdapter = _CaptureAdapter((options) {
+        captured = options;
+      });
+
+      await OneRequest(headers: {'X-Instance': 'i'}).send<Map<String, dynamic>>(
+        url: 'https://example.test/headers',
+        method: RequestType.GET,
+        header: {'X-Override': 'call', 'X-Call': 'c'},
+        loader: false,
+        resultOverlay: false,
+      );
+
+      expect(captured?.headers['X-Global'], 'g');
+      expect(captured?.headers['X-Instance'], 'i');
+      expect(captured?.headers['X-Call'], 'c');
+      expect(captured?.headers['X-Override'], 'call');
     });
 
     test('logger configuration with separate error and response loggers', () {
@@ -310,4 +346,79 @@ void main() {
       );
     });
   });
+}
+
+class _MapAdapter implements HttpClientAdapter {
+  _MapAdapter(this.status, this.body);
+
+  final int status;
+  final Map<String, dynamic> body;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    return ResponseBody.fromString(
+      '{"custom_message":"${body['custom_message']}"}',
+      status,
+      headers: {
+        Headers.contentTypeHeader: [Headers.jsonContentType],
+      },
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+class _RetryAdapter implements HttpClientAdapter {
+  _RetryAdapter(this.beforeSuccess);
+
+  final void Function() beforeSuccess;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    beforeSuccess();
+    return ResponseBody.fromString(
+      '{"ok":true}',
+      200,
+      headers: {
+        Headers.contentTypeHeader: [Headers.jsonContentType],
+      },
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+class _CaptureAdapter implements HttpClientAdapter {
+  _CaptureAdapter(this.onFetch);
+
+  final void Function(RequestOptions options) onFetch;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    onFetch(options);
+    return ResponseBody.fromString(
+      '{"ok":true}',
+      200,
+      headers: {
+        Headers.contentTypeHeader: [Headers.jsonContentType],
+      },
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
 }
